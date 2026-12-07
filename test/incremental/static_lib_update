@@ -1,0 +1,47 @@
+#lib {
+-Mroot=root.zig
+#}
+
+#write root.zig {
+// A static library's flush writes the archive over the output file, so an
+// update that reads back its own debug info from that file must not find the
+// archive there (MachO: "bad decl abbrev code" / "DWARF TODO: 'InputOutput'").
+pub const Pixel = struct { y: u16, cb: u16, cr: u16 };
+pub const scale: u32 = 3;
+export fn lib_decode(n: u32) u32 {
+    var p: Pixel = .{ .y = @intCast(n & 0xffff), .cb = 1, .cr = 2 };
+    p.cb +%= 1;
+    return @as(u32, p.y) * scale + p.cb + p.cr;
+}
+#}
+#update
+#check errors {
+#}
+
+#write root.zig {
+pub const Pixel = struct { y: u16, cb: u16, cr: u16, a: u16 = 0 };
+pub const scale: u32 = 5;
+export fn lib_decode(n: u32) u32 {
+    var p: Pixel = .{ .y = @intCast(n & 0xffff), .cb = 1, .cr = 2 };
+    p.a +%= 1;
+    return @as(u32, p.y) * scale + p.cb + p.cr + p.a;
+}
+export fn lib_scale() u32 {
+    return scale;
+}
+#}
+#update
+#check errors {
+#}
+
+#write root.zig {
+pub const Pixel = struct { y: u16, cb: u16, cr: u16 };
+pub const scale: u32 = 7;
+export fn lib_decode(n: u32) u32 {
+    const p: Pixel = .{ .y = @intCast(n & 0xffff), .cb = 1, .cr = 2 };
+    return @as(u32, p.y) * scale + p.cb + p.cr;
+}
+#}
+#update
+#check errors {
+#}

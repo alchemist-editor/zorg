@@ -213,10 +213,48 @@ pub fn flushStaticLib(macho_file: *MachO, comp: *Compilation) link.Error!void {
 
     assert(writer.end == total_size);
 
-    try macho_file.setLength(total_size);
-    try macho_file.pwriteAll(writer.buffered(), 0);
+    try writeArchive(macho_file, writer.buffered());
 
     if (diags.hasErrors()) return error.AlreadyReported;
+}
+
+/// Puts the archive at the output path without writing it into the output file the linker
+/// keeps open. That file holds the Zig object's image, and an incremental update writes and
+/// reads it again at the section offsets (Dwarf reads its own entries back): written over by the
+/// archive, the next update read archive bytes as debug info ("bad decl abbrev code", or
+/// "DWARF TODO: 'InputOutput'" past the archive's end). A static library is never closed and
+/// reopened between updates (`canMakeExecutable`), so the open file keeps the object while a
+/// new file, renamed over the path, takes its place there.
+fn writeArchive(macho_file: *MachO, bytes: []const u8) error{AlreadyReported}!void {
+    const comp = macho_file.base.comp;
+    const gpa = comp.gpa;
+    const io = comp.io;
+    const diags = &comp.link_diags;
+    const emit = macho_file.base.emit;
+
+    const random_integer = r: {
+        var x: u32 = undefined;
+        io.random(@ptrCast(&x));
+        break :r x;
+    };
+    const tmp_sub_path = std.fmt.allocPrint(gpa, "{s}-{x}", .{ emit.sub_path, random_integer }) catch
+        return diags.fail("failed to write archive: out of memory", .{});
+    defer gpa.free(tmp_sub_path);
+
+    const tmp = emit.root_dir.handle.createFile(io, tmp_sub_path, .{
+        .truncate = true,
+        .permissions = link.File.determinePermissions(comp.config.output_mode, comp.config.link_mode),
+    }) catch |err| return diags.fail("failed to create archive: {t}", .{err});
+    tmp.writePositionalAll(io, bytes, 0) catch |err| {
+        tmp.close(io);
+        emit.root_dir.handle.deleteFile(io, tmp_sub_path) catch {};
+        return diags.fail("failed to write archive: {t}", .{err});
+    };
+    tmp.close(io);
+    emit.root_dir.handle.rename(tmp_sub_path, emit.root_dir.handle, emit.sub_path, io) catch |err| {
+        emit.root_dir.handle.deleteFile(io, tmp_sub_path) catch {};
+        return diags.fail("failed to move archive into place: {t}", .{err});
+    };
 }
 
 fn parseInputFilesAr(macho_file: *MachO) !void {
