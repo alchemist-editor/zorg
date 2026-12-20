@@ -5340,11 +5340,14 @@ fn createThunks(macho_file: *MachO, sect_id: u8) !void {
         start_atom.value = advanceSection(header, start_atom.size, start_atom.alignment);
         i += 1;
 
-        while (i < atoms.len and
-            header.size - start_atom.value < max_allowed_distance) : (i += 1)
-        {
+        while (i < atoms.len) : (i += 1) {
             const atom = atoms[i].getAtom(macho_file).?;
             assert(atom.isAlive());
+            // The group's thunk follows its last atom, and its first atom has to reach it: an
+            // atom that would end past the allowed distance starts the next group. The margin
+            // is for the thunk alone, not for an atom larger than it.
+            const end = atom.alignment.forward(header.size) + atom.size;
+            if (end - start_atom.value >= max_allowed_distance) break;
             atom.value = advanceSection(header, atom.size, atom.alignment);
         }
 

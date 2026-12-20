@@ -769,7 +769,10 @@ fn writeHeader(macho_file: *MachO, ncmds: usize, sizeofcmds: usize) !void {
     var header: macho.mach_header_64 = .{};
     header.filetype = macho.MH_OBJECT;
 
-    const subsections_via_symbols = for (macho_file.objects.items) |index| {
+    // The Zig compilation's own code and data are an atom per symbol with every reference
+    // between them relocated, which is what the flag promises: without it a linker takes each
+    // section as one atom, and all of a large program's code is past a branch's reach.
+    const subsections_via_symbols = macho_file.getZigObject() != null or for (macho_file.objects.items) |index| {
         const object = macho_file.getFile(index).?.object;
         if (object.hasSubsections()) break true;
     } else false;
