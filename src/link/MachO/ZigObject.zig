@@ -1073,10 +1073,16 @@ fn updateTlv(
 
     log.debug("updateTlv {f} (0x{x})", .{ nav.fqn.fmt(ip), nav_index });
 
+    // Named as every other declaration is, with C's underscore: a bare name that happens to
+    // start with `l` or `L` (`library.x`) is an assembler's label to a linker, which leaves it
+    // out of the symbol table of the program an object of this code is linked into.
+    const name = try std.fmt.allocPrint(zcu.gpa, "_{s}", .{nav.fqn.toSlice(ip)});
+    defer zcu.gpa.free(name);
+
     // 1. Lower TLV initializer
     const init_sym_index = try self.createTlvInitializer(
         macho_file,
-        nav.fqn.toSlice(ip),
+        name,
         zcu.navAlignment(nav_index),
         sect_index,
         code,
@@ -1095,7 +1101,7 @@ fn updateTlv(
     }
 
     // 2. Create TLV descriptor
-    try self.createTlvDescriptor(macho_file, sym_index, init_sym_index, nav.fqn.toSlice(ip));
+    try self.createTlvDescriptor(macho_file, sym_index, init_sym_index, name);
 }
 
 fn createTlvInitializer(

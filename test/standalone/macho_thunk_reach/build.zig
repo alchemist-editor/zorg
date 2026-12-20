@@ -41,5 +41,28 @@ pub fn build(b: *std.Build) void {
         check.addFileArg(obj);
         check.expectExitCode(0);
         test_step.dependOn(&check.step);
+
+        // A thread-local of that object keeps its symbol in the program the object is linked
+        // into, also when its name starts with `l` (`ltls.counter`), an assembler's label to a
+        // linker if it had no underscore before it.
+        const link = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-fno-llvm", "-lc" });
+        link.setName("link subsections object");
+        link.addFileArg(b.path("tls_main.c"));
+        link.addFileArg(obj);
+        const exe = link.addPrefixedOutputFileArg("-femit-bin=", "tls_main");
+
+        const run = std.Build.Step.Run.create(b, "run tls_main");
+        run.addFileArg(exe);
+        run.expectExitCode(0);
+        test_step.dependOn(&run.step);
+
+        const symbol = b.addSystemCommand(&.{ b.graph.zig_exe, "run", "-fno-llvm" });
+        symbol.setName("check thread-local symbol");
+        symbol.addFileArg(b.path("check.zig"));
+        symbol.addArg("--");
+        symbol.addFileArg(exe);
+        symbol.addArg("_ltls.counter");
+        symbol.expectExitCode(0);
+        test_step.dependOn(&symbol.step);
     }
 }
