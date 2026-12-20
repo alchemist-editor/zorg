@@ -415,10 +415,12 @@ fn resetLinkState(self: *MachO) void {
         thnks.clearRetainingCapacity();
         out.clearRetainingCapacity();
         relocs.clearRetainingCapacity();
+        // Counted again by every flush of an object, a Zig section's too: left as it was, the
+        // section's table kept the relocations of each write before under this one's.
+        header.nreloc = 0;
         if (self.isZigSection(@intCast(index))) continue;
         atoms.clearRetainingCapacity();
         header.size = 0;
-        header.nreloc = 0;
     }
     for (&[_]*?u8{
         &self.text_sect_index,
