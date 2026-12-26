@@ -98,15 +98,12 @@ pub fn wantsLiveness(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     };
 }
 
-/// Whether the backend wants `Air.Inline` to inline calls before code generation. Backends that
-/// inline on their own (LLVM) or leave it to another compiler (C) do not.
-pub fn wantsInlining(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
+/// Whether the backend wants `Air.Forward` to replace locals with their values. Backends that lower to an
+/// optimizing compiler do this better on their own.
+pub fn wantsForwarding(pt: Zcu.PerThread, nav_index: InternPool.Nav.Index) bool {
     const zcu = pt.zcu;
     const target = &zcu.navFileScope(nav_index).mod.?.resolved_target.result;
-    return switch (target_util.zigBackend(target, zcu.comp.config.use_llvm)) {
-        else => false,
-        .stage2_aarch64 => true,
-    };
+    return target_util.zigBackend(target, zcu.comp.config.use_llvm) == .stage2_x86_64;
 }
 
 /// Every code generation backend has a different MIR representation. However, we want to pass
@@ -135,6 +132,17 @@ pub const AnyMir = union {
             .stage2_spirv => "spirv",
             .zsf_spork8 => "spork8",
             else => unreachable,
+        };
+    }
+
+    /// The alignment that the code needs besides the default one, unless the function has its own.
+    pub fn alignment(mir: *const AnyMir, zcu: *const Zcu) InternPool.Alignment {
+        return switch (target_util.zigBackend(&zcu.root_mod.resolved_target.result, zcu.comp.config.use_llvm)) {
+            .stage2_x86_64 => if (dev.env.supports(.x86_64_backend) and mir.x86_64.loop_heads.len > 0)
+                @import("codegen/x86_64/LoopHeads.zig").alignment
+            else
+                .@"1",
+            else => .@"1",
         };
     }
 

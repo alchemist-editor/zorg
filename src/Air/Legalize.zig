@@ -1,6 +1,7 @@
 pt: Zcu.PerThread,
 air_instructions: std.MultiArrayList(Air.Inst),
 air_extra: std.ArrayList(u32),
+proven: ProvenChecks = .{},
 features: if (switch (dev.env) {
     .bootstrap => @import("../codegen/c.zig").legalizeFeatures(undefined),
     else => null,
@@ -178,6 +179,11 @@ pub const Feature = enum {
     /// Replace `mul_safe` with an explicit safety check which `call`s the panic function on failure.
     /// Not compatible with `scalarize_mul_safe`.
     expand_mul_safe,
+    /// Replace `mul_safe` of an unsigned integer of at most 64 bits and a constant with a comparison
+    /// to the greatest integer whose product fits, and a `mul_wrap` or `shl`.
+    expand_mul_safe_constant,
+    /// Remove safety checks whose condition was checked before on every path to them.
+    remove_proven_checks,
 
     /// Replace `div_ceil` with truncating division followed by a remainder based adjustment for integers,
     /// or division followed by ceil for floats.
@@ -204,6 +210,11 @@ pub const Feature = enum {
     expand_array_splat,
     /// Replace `array_to_vector` with an `array_elem_val` per element followed by an `aggregate_init`.
     expand_array_to_vector,
+    /// Replace conversions between arrays and vectors by a `bit_cast` if the elements have no padding
+    /// bits. That is `array_to_vector`, and an `aggregate_init` of an array from all elements of a
+    /// vector in order. For backends that have both in memory as consecutive elements then.
+    /// Takes precedence over `expand_array_to_vector`.
+    array_vector_to_bit_cast,
     /// Replace `ptr_elem_val` with an `ptr_elem_ptr` followed by a `load`.
     expand_ptr_elem_val,
     /// Replace `array_to_slice` with a `ptr_cast` followed by a `slice`.
@@ -252,6 +263,15 @@ pub const Feature = enum {
     /// a splat, which is then replaced by its scalar as `unsplat_shift_rhs` does. The backend
     /// lowers these operations on the whole vector.
     keep_simd_int_vectors,
+    /// Exempts these operations on vectors of 128 bits from scalarization:
+    /// * shifts of all elements by the same constant, for integers of 16, 32 and 64 bits, except the
+    ///   right shift of signed integers of 64 bits
+    /// * comparisons of integers of 8, 16, 32 and 64 bits, and of floats of 32 and 64 bits
+    /// * `select` with a constant condition, for elements of 32 and 64 bits
+    keep_vector_ops_128,
+    /// `keep_vector_ops_128` for vectors of 256 bits. Also exempts shifts by a vector, constant or
+    /// not, for vectors of both sizes and elements of 32 and 64 bits, with the same exception.
+    keep_vector_ops_256,
 
     fn scalarize(tag: Air.Inst.Tag) Feature {
         return switch (tag) {
@@ -359,6 +379,8 @@ pub fn legalize(air: *Air, pt: Zcu.PerThread, features: *const Features) Error!v
         .features = .init(features),
     };
     defer air.* = l.getTmpAir();
+    if (l.features.has(.remove_proven_checks)) l.proven = try .init(pt.zcu.gpa, air);
+    defer l.proven.deinit(pt.zcu.gpa);
     const main_extra = l.extraData(Air.Block, l.air_extra.items[@backingInt(Air.ExtraIndex.main_block)]);
     try l.legalizeBody(main_extra.end, main_extra.data.body_len);
 }
@@ -389,6 +411,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
 
     const zcu = l.pt.zcu;
     const ip = &zcu.intern_pool;
+    const proven_scope = l.proven.len;
+    defer l.proven.len = proven_scope;
     for (0..body_len) |body_index| {
         const inst: Air.Inst.Index = @fromBackingInt(@intCast(l.air_extra.items[body_start + body_index]));
         inst: switch (l.air_instructions.items(.tag)[@backingInt(inst)]) {
@@ -541,6 +565,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                         continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .bin_op));
                     }
                 }
+                if (l.features.has(.expand_mul_safe_constant)) {
+                    if (try l.safeMulConstantBlockPayload(inst)) |payload| {
+                        continue :inst l.replaceInst(inst, .block, payload);
+                    }
+                }
             },
             .ptr_add, .ptr_sub => {},
             inline .add_with_overflow,
@@ -607,7 +636,9 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                             }
                         }
                     }
-                    if (l.features.has(comptime .scalarize(air_tag))) {
+                    if (l.features.has(comptime .scalarize(air_tag)) and
+                        (air_tag == .shl_sat or !l.keepVectorShift(air_tag, l.typeOf(bin_op.lhs), bin_op.rhs)))
+                    {
                         continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .bin_op));
                     }
                 }
@@ -744,6 +775,8 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .int_cast_safe => if (l.features.has(.expand_int_cast_safe)) {
                 assert(!l.features.has(.scalarize_int_cast_safe)); // it doesn't make sense to do both
                 if (try l.safeIntcastBlockPayload(inst)) |payload| {
+                    const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
+                    if (ty_op.ty.zigTypeTag(zcu) == .int) l.proven.cast(inst, ty_op.operand);
                     continue :inst l.replaceInst(inst, .block, payload);
                 }
                 const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
@@ -801,10 +834,25 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                     .soft_float => continue :inst l.replaceInst(inst, .block, try l.safeIntFromFloatBlockPayload(inst, optimized)),
                 }
             },
-            .block, .loop => {
+            .block, .loop => |air_tag| {
                 const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
                 const extra = l.extraData(Air.Block, ty_pl.payload);
+                if (air_tag == .block and l.features.has(.remove_proven_checks)) {
+                    const air = l.getTmpAir();
+                    if (ProvenChecks.unwrap(&air, inst)) |check| {
+                        if (l.proven.contains(&air, zcu, check.condition)) {
+                            // Only leave the block.
+                            l.air_extra.items[extra.end] = @backingInt(check.leave);
+                            continue;
+                        }
+                        try l.legalizeBody(extra.end, extra.data.body_len);
+                        l.proven.add(&l.getTmpAir(), zcu, check.condition.toRef(), true);
+                        continue;
+                    }
+                }
+                if (air_tag == .loop) l.proven.startLoop();
                 try l.legalizeBody(extra.end, extra.data.body_len);
+                if (air_tag == .block and l.features.has(.remove_proven_checks)) l.proven.addAfter(&l.getTmpAir(), zcu, inst);
             },
             .repeat,
             .br,
@@ -878,19 +926,25 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             inline .cmp_vector, .cmp_vector_optimized => |air_tag| {
                 const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
                 const payload = l.extraData(Air.VectorCmp, ty_pl.payload).data;
-                switch (l.wantScalarizeOrSoftFloat(air_tag, l.typeOf(payload.lhs))) {
+                if (!l.keepVectorCompare(l.typeOf(payload.lhs))) switch (l.wantScalarizeOrSoftFloat(air_tag, l.typeOf(payload.lhs))) {
                     .none => {},
                     .scalarize => continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .cmp_vector)),
                     .soft_float => unreachable, // the operand is not a scalar
-                }
+                };
             },
             .cond_br => {
+                const proven_len = l.proven.len;
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const extra = l.extraData(Air.CondBr, pl_op.payload);
-                try l.legalizeBody(extra.end, extra.data.then_body_len);
-                try l.legalizeBody(extra.end + extra.data.then_body_len, extra.data.else_body_len);
+                const body_starts = [2]usize{ extra.end, extra.end + extra.data.then_body_len };
+                for (body_starts, [2]u32{ extra.data.then_body_len, extra.data.else_body_len }, [2]bool{ true, false }) |start, len, holds| {
+                    if (l.features.has(.remove_proven_checks)) l.proven.add(&l.getTmpAir(), zcu, pl_op.operand, holds);
+                    try l.legalizeBody(start, len);
+                    l.proven.len = proven_len;
+                }
             },
-            .switch_br, .loop_switch_br => {
+            .switch_br, .loop_switch_br => |air_tag| {
+                if (air_tag == .loop_switch_br) l.proven.startLoop();
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const extra = l.extraData(Air.SwitchBr, pl_op.payload);
                 const hint_bag_count = @divCeil(extra.data.cases_len + 1, 10);
@@ -938,6 +992,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 if (ptr_info.packed_offset.host_size > 0 and ptr_info.flags.vector_index == .none) {
                     continue :inst l.replaceInst(inst, .block, try l.packedLoadBlockPayload(inst));
                 }
+                l.proven.load(inst, ty_op.operand);
             },
             .ret, .ret_safe, .ret_load => {},
             .store, .store_safe => if (l.features.has(.expand_packed_store)) {
@@ -946,6 +1001,7 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 if (ptr_info.packed_offset.host_size > 0 and ptr_info.flags.vector_index == .none) {
                     continue :inst l.replaceInst(inst, .block, try l.packedStoreBlockPayload(inst));
                 }
+                l.proven.store(bin_op.lhs);
             },
             .unreach,
             .optional_payload,
@@ -988,7 +1044,10 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .ptr_elem_val => if (l.features.has(.expand_ptr_elem_val)) {
                 continue :inst l.replaceInst(inst, .block, try l.ptrElemValBlockPayload(inst));
             },
-            .array_to_vector => if (l.features.has(.expand_array_to_vector)) {
+            .array_to_vector => if (l.features.has(.array_vector_to_bit_cast) and l.arrayToVectorIsBitCast(inst)) {
+                const ty_op = l.air_instructions.items(.data)[@backingInt(inst)].ty_op;
+                continue :inst l.replaceInst(inst, .bit_cast, .{ .ty_op = ty_op });
+            } else if (l.features.has(.expand_array_to_vector)) {
                 continue :inst l.replaceInst(inst, .block, try l.arrayToVectorBlockPayload(inst));
             },
             .array_to_slice => if (l.features.has(.expand_array_to_slice)) {
@@ -1059,11 +1118,11 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
             .select => {
                 const pl_op = l.air_instructions.items(.data)[@backingInt(inst)].pl_op;
                 const bin = l.extraData(Air.Bin, pl_op.payload).data;
-                switch (l.wantScalarizeOrSoftFloat(.select, l.typeOf(bin.lhs))) {
+                if (!l.keepConstantSelect(l.typeOf(bin.lhs), pl_op.operand)) switch (l.wantScalarizeOrSoftFloat(.select, l.typeOf(bin.lhs))) {
                     .none => {},
                     .scalarize => continue :inst l.replaceInst(inst, .block, try l.scalarizeBlockPayload(inst, .select)),
                     .soft_float => unreachable, // the operand is not a scalar
-                }
+                };
             },
             .memset,
             .memset_safe,
@@ -1087,6 +1146,9 @@ fn legalizeBody(l: *Legalize, body_start: usize, body_len: usize) Error!void {
                 const agg_ty = ty_pl.ty;
                 switch (agg_ty.zigTypeTag(zcu)) {
                     else => {},
+                    .array => if (l.features.has(.array_vector_to_bit_cast)) if (l.vectorWithElemsOf(inst)) |vector| {
+                        continue :inst l.replaceInst(inst, .bit_cast, .{ .ty_op = .{ .ty = agg_ty, .operand = vector } });
+                    },
                     .@"union" => unreachable,
                     .@"struct" => switch (agg_ty.containerLayout(zcu)) {
                         .auto, .@"extern" => {},
@@ -2360,7 +2422,7 @@ fn safeIntcastBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?Air.I
     const operand_info = operand_scalar_ty.intInfo(zcu);
     const dest_info = dest_scalar_ty.intInfo(zcu);
 
-    const have_min_check, const have_max_check = c: {
+    var have_min_check, var have_max_check = c: {
         const dest_pos_bits = dest_info.bits - @intFromBool(dest_info.signedness == .signed);
         const operand_pos_bits = operand_info.bits - @intFromBool(operand_info.signedness == .signed);
         const dest_allows_neg = dest_info.signedness == .signed and dest_info.bits > 0;
@@ -2370,6 +2432,19 @@ fn safeIntcastBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?Air.I
             dest_pos_bits < operand_pos_bits,
         };
     };
+
+    if (l.features.has(.remove_proven_checks) and !is_vector and l.proven.len > 0) {
+        const dest_int_ty = if (dest_is_enum) dest_ty.backingIntType(zcu) else dest_ty;
+        const air = l.getTmpAir();
+        if (have_min_check) {
+            const min: Air.Inst.Ref = .fromValue(try dest_int_ty.minInt(pt, operand_ty));
+            have_min_check = !l.proven.isInRange(&air, zcu, operand_ref, .min, min);
+        }
+        if (have_max_check) {
+            const max: Air.Inst.Ref = .fromValue(try dest_int_ty.maxInt(pt, operand_ty));
+            have_max_check = !l.proven.isInRange(&air, zcu, operand_ref, .max, max);
+        }
+    }
 
     if (!have_enum_value_check and !have_min_check and !have_max_check) {
         return null;
@@ -2700,6 +2775,63 @@ fn safeArithmeticBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index, overflow_
     try condbr.finish(l);
     return .{ .ty_pl = .{
         .ty = operand_ty,
+        .payload = try l.addBlockBody(main_block.body()),
+    } };
+}
+
+fn safeMulConstantBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!?Air.Inst.Data {
+    const pt = l.pt;
+    const zcu = pt.zcu;
+    const bin_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].bin_op;
+    const ty = l.typeOf(bin_op.lhs);
+    if (ty.zigTypeTag(zcu) != .int) return null;
+    const info = ty.intInfo(zcu);
+    if (info.signedness != .unsigned or info.bits > 64) return null;
+
+    const operand, const constant = if (bin_op.rhs.toInterned()) |rhs|
+        .{ bin_op.lhs, rhs }
+    else if (bin_op.lhs.toInterned()) |lhs|
+        .{ bin_op.rhs, lhs }
+    else
+        return null;
+    if (zcu.intern_pool.isUndef(constant)) return null;
+    const factor = Value.fromInterned(constant).toUnsignedInt(zcu);
+    if (factor == 0) return null;
+
+    // %orig = block({
+    //   %1 = cmp_gt(%x, @max_operand)
+    //   %2 = cond_br(%1, {
+    //     %3 = call(@panic.integerOverflow, [])
+    //     %4 = unreach()
+    //   }, {
+    //     %5 = mul_wrap(%x, @factor), or shl for a power of two
+    //     %6 = br(%orig, %5)
+    //   })
+    // })
+    var inst_buf: [6]Air.Inst.Index = undefined;
+    try l.air_instructions.ensureUnusedCapacity(zcu.gpa, inst_buf.len);
+    var main_block: Block = .init(&inst_buf);
+    if (factor == 1) {
+        main_block.addBr(l, orig_inst, operand);
+        _ = main_block.stealRemainingCapacity();
+    } else {
+        const max = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - info.bits);
+        const max_operand = Air.internedToRef((try pt.intValue(ty, max / factor)).toIntern());
+        const overflows = try main_block.addCmp(l, .gt, operand, max_operand, .{});
+        var condbr: CondBr = .init(l, overflows.toRef(), &main_block, .{ .true = .cold });
+        condbr.then_block = .init(main_block.stealRemainingCapacity());
+        try condbr.then_block.addPanic(l, .integer_overflow);
+        condbr.else_block = .init(condbr.then_block.stealRemainingCapacity());
+        const product = if (std.math.isPowerOfTwo(factor)) product: {
+            const amount = try pt.intValue(try pt.intType(.unsigned, Type.smallestUnsignedBits(info.bits - 1)), std.math.log2_int(u64, factor));
+            break :product condbr.else_block.addBinOp(l, .shl, operand, Air.internedToRef(amount.toIntern()));
+        } else condbr.else_block.addBinOp(l, .mul_wrap, operand, Air.internedToRef(constant));
+        condbr.else_block.addBr(l, orig_inst, product.toRef());
+        _ = condbr.else_block.stealRemainingCapacity();
+        try condbr.finish(l);
+    }
+    return .{ .ty_pl = .{
+        .ty = ty,
         .payload = try l.addBlockBody(main_block.body()),
     } };
 }
@@ -3138,6 +3270,42 @@ fn ptrElemValBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Ins
             .payload = try l.addBlockBody(main_block.body()),
         },
     };
+}
+
+/// Whether arrays and vectors of `elem_ty` have the same bits. A vector can still have padding at its end.
+fn elemHasNoPadding(elem_ty: Type, zcu: *const Zcu) bool {
+    return elem_ty.hasRuntimeBits(zcu) and elem_ty.hasBitRepresentation(zcu) and
+        elem_ty.bitSize(zcu) == 8 * elem_ty.abiSize(zcu);
+}
+
+fn arrayToVectorIsBitCast(l: *const Legalize, inst: Air.Inst.Index) bool {
+    const zcu = l.pt.zcu;
+    const array_ty = l.typeOf(l.air_instructions.items(.data)[@backingInt(inst)].ty_op.operand);
+    return array_ty.sentinel(zcu) == null and elemHasNoPadding(array_ty.childType(zcu), zcu);
+}
+
+/// If the `aggregate_init` of an array `inst` has all elements of a vector in order, returns the vector.
+fn vectorWithElemsOf(l: *const Legalize, inst: Air.Inst.Index) ?Air.Inst.Ref {
+    const zcu = l.pt.zcu;
+    const ty_pl = l.air_instructions.items(.data)[@backingInt(inst)].ty_pl;
+    // A sentinel is not among the operands, but has to be stored too.
+    if (ty_pl.ty.sentinel(zcu) != null) return null;
+    const len: usize = @intCast(ty_pl.ty.arrayLen(zcu));
+    if (len == 0 or !elemHasNoPadding(ty_pl.ty.childType(zcu), zcu)) return null;
+    const elems: []const Air.Inst.Ref = @ptrCast(l.air_extra.items[ty_pl.payload..][0..len]);
+    var vector: Air.Inst.Ref = .none;
+    for (elems, 0..) |elem, elem_index| {
+        const elem_inst = elem.toIndex() orelse return null;
+        if (l.air_instructions.items(.tag)[@backingInt(elem_inst)] != .array_elem_val) return null;
+        const bin_op = l.air_instructions.items(.data)[@backingInt(elem_inst)].bin_op;
+        const index = bin_op.rhs.toInterned() orelse return null;
+        if (elem_index == 0) vector = bin_op.lhs;
+        if (bin_op.lhs != vector or Value.fromInterned(index).toUnsignedInt(zcu) != elem_index) return null;
+    }
+    const vector_ty = l.typeOf(vector);
+    if (!vector_ty.isVector(zcu) or vector_ty.vectorLen(zcu) != len or
+        vector_ty.childType(zcu).toIntern() != ty_pl.ty.childType(zcu).toIntern()) return null;
+    return vector;
 }
 
 fn arrayToVectorBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index) Error!Air.Inst.Data {
@@ -4034,19 +4202,34 @@ fn softFloatModBlockPayload(
 
     const float_ty = l.typeOfIndex(orig_inst);
 
-    var inst_buf: [10]Air.Inst.Index = undefined;
+    const int_ty: Type, const sign_bit: Value = switch (float_ty.floatBits(zcu.getTarget())) {
+        16 => .{ .u16, try pt.intValue(.u16, @as(u16, 1) << 15) },
+        32 => .{ .u32, try pt.intValue(.u32, @as(u32, 1) << 31) },
+        64 => .{ .u64, try pt.intValue(.u64, @as(u64, 1) << 63) },
+        80 => .{ .u80, try pt.intValue(.u80, @as(u80, 1) << 79) },
+        128 => .{ .u128, try pt.intValue(.u128, @as(u128, 1) << 127) },
+        else => unreachable,
+    };
+
+    const sign_bit_ref: Air.Inst.Ref = .fromValue(sign_bit);
+
+    var inst_buf: [14]Air.Inst.Index = undefined;
     var main_block: Block = .init(&inst_buf);
     try l.air_instructions.ensureUnusedCapacity(gpa, inst_buf.len);
 
     const rem = try main_block.addCompilerRtCall(l, softFloatFunc(.rem, float_ty, zcu), &.{ lhs, rhs });
-    const lhs_lt_zero = try main_block.addSoftFloatCmp(l, float_ty, .lt, lhs, .fromValue(try pt.floatValue(float_ty, 0.0)));
+    const rem_as_int = main_block.addBitCast(l, int_ty, rem.toRef());
+    const rhs_as_int = main_block.addBitCast(l, int_ty, rhs);
+    const rhs_sign = main_block.addBinOp(l, .bit_and, rhs_as_int, sign_bit_ref).toRef();
+    const rem_xor_rhs_sign_as_int = main_block.addBinOp(l, .xor, rem_as_int, rhs_sign).toRef();
+    const rem_xor_rhs_sign = main_block.addBitCast(l, float_ty, rem_xor_rhs_sign_as_int);
+    const need_correction = try main_block.addSoftFloatCmp(l, float_ty, .lt, rem_xor_rhs_sign, .fromValue(try pt.floatValue(float_ty, 0.0)));
 
-    var condbr: CondBr = .init(l, lhs_lt_zero, &main_block, .{});
+    var condbr: CondBr = .init(l, need_correction, &main_block, .{});
     condbr.then_block = .init(main_block.stealRemainingCapacity());
     {
         const add = try condbr.then_block.addCompilerRtCall(l, softFloatFunc(.add, float_ty, zcu), &.{ rem.toRef(), rhs });
-        const inner_rem = try condbr.then_block.addCompilerRtCall(l, softFloatFunc(.rem, float_ty, zcu), &.{ add.toRef(), rhs });
-        const casted_result = condbr.then_block.addBitCast(l, float_ty, inner_rem.toRef());
+        const casted_result = condbr.then_block.addBitCast(l, float_ty, add.toRef());
         condbr.then_block.addBr(l, orig_inst, casted_result);
     }
     condbr.else_block = .init(condbr.then_block.stealRemainingCapacity());
@@ -4128,6 +4311,64 @@ fn keepSimdIntVector(l: *const Legalize, ty: Type) bool {
             64, 128 => true,
             else => false,
         },
+        else => false,
+    };
+}
+
+fn keepVectorOps(l: *const Legalize, ty: Type) bool {
+    if (!l.features.hasAny(&.{ .keep_vector_ops_128, .keep_vector_ops_256 })) return false;
+    const zcu = l.pt.zcu;
+    return switch (ty.vectorLen(zcu) * ty.childType(zcu).bitSize(zcu)) {
+        128 => l.features.has(.keep_vector_ops_128),
+        256 => l.features.has(.keep_vector_ops_256),
+        else => false,
+    };
+}
+
+/// Whether `keep_vector_ops_128` or `_256` exempts the shift of a vector of type `ty` by `rhs`.
+fn keepVectorShift(l: *const Legalize, tag: Air.Inst.Tag, ty: Type, rhs: Air.Inst.Ref) bool {
+    if (!l.keepVectorOps(ty)) return false;
+    const zcu = l.pt.zcu;
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.isInt(zcu)) return false;
+    const info = elem_ty.intInfo(zcu);
+    switch (info.bits) {
+        16, 32 => {},
+        64 => if (info.signedness == .signed and (tag == .shr or tag == .shr_exact)) return false,
+        else => return false,
+    }
+    if (rhs.toInterned()) |amounts| if (Value.fromInterned(amounts).isUndef(zcu)) return false;
+    if (info.bits != 16 and l.features.has(.keep_vector_ops_256)) return true;
+    return switch (zcu.intern_pool.indexToKey(rhs.toInterned() orelse return false)) {
+        else => false,
+        .aggregate => |aggregate| switch (aggregate.storage) {
+            else => false,
+            .repeated_elem => |elem| !Value.fromInterned(elem).isUndef(zcu),
+        },
+    };
+}
+
+/// Whether `keep_vector_ops_128` or `_256` exempts the comparison of vectors of type `ty`.
+fn keepVectorCompare(l: *const Legalize, ty: Type) bool {
+    if (!l.keepVectorOps(ty)) return false;
+    const zcu = l.pt.zcu;
+    const elem_ty = ty.childType(zcu);
+    return switch (elem_ty.bitSize(zcu)) {
+        8, 16 => elem_ty.isInt(zcu),
+        32, 64 => elem_ty.isInt(zcu) or elem_ty.isRuntimeFloat(),
+        else => false,
+    };
+}
+
+/// Whether `keep_vector_ops_128` or `_256` exempts the `select` of a vector of type `ty` by `cond`.
+fn keepConstantSelect(l: *const Legalize, ty: Type, cond: Air.Inst.Ref) bool {
+    const zcu = l.pt.zcu;
+    const cond_val: Value = .fromInterned(cond.toInterned() orelse return false);
+    if (cond_val.isUndef(zcu) or !l.keepVectorOps(ty)) return false;
+    const elem_ty = ty.childType(zcu);
+    if (!elem_ty.isInt(zcu) and !elem_ty.isRuntimeFloat()) return false;
+    return switch (elem_ty.bitSize(zcu)) {
+        32, 64 => true,
         else => false,
     };
 }
@@ -4561,4 +4802,5 @@ const Legalize = @This();
 const std = @import("std");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
+const ProvenChecks = @import("ProvenChecks.zig");
 const Zcu = @import("../Zcu.zig");

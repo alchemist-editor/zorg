@@ -1013,7 +1013,11 @@ pub fn uavSymbol(
         assert(metadata.allocated);
         const sym = self.symbol(metadata.symbol_index);
         const existing_alignment = sym.atom(elf_file).?.alignment;
-        if (uav_alignment.order(existing_alignment).compare(.lte))
+        // A type layout may have changed since an earlier update. Everything which uses this UAV
+        // depends on the same layouts, so gets the new symbol.
+        const outdated = metadata.generation != zcu.generation and
+            zcu.layout_changes.affect(zcu.comp.io, &zcu.intern_pool, uav, metadata.generation);
+        if (!outdated and uav_alignment.order(existing_alignment).compare(.lte))
             return @fromBackingInt(@intCast(metadata.symbol_index));
     }
 
@@ -1051,6 +1055,7 @@ pub fn uavSymbol(
     try self.uavs.put(gpa, uav, .{
         .symbol_index = @backingInt(sym_index),
         .allocated = true,
+        .generation = zcu.generation,
     });
     return sym_index;
 }
@@ -1365,6 +1370,7 @@ fn updateNavCode(
     shdr_index: u32,
     code: []const u8,
     stt_bits: u8,
+    code_alignment: Atom.Alignment,
 ) link.Error!void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -1381,7 +1387,7 @@ fn updateNavCode(
         .none => switch (mod.optimize_mode) {
             .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
             .small => target_util.minFunctionAlignment(target),
-        }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+        }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)).maxStrict(code_alignment),
         else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
     };
 
@@ -1574,7 +1580,7 @@ pub fn updateFunc(
         const atom_ptr = self.atom(self.symbol(sym_index).ref.index).?;
         break :blk .{ atom_ptr.value, atom_ptr.alignment };
     };
-    try self.updateNavCode(elf_file, pt, func.owner_nav, sym_index, shndx, code, elf.STT_FUNC);
+    try self.updateNavCode(elf_file, pt, func.owner_nav, sym_index, shndx, code, elf.STT_FUNC, mir.alignment(zcu));
     const new_rva, const new_alignment = blk: {
         const atom_ptr = self.atom(self.symbol(sym_index).ref.index).?;
         break :blk .{ atom_ptr.value, atom_ptr.alignment };
@@ -1703,7 +1709,7 @@ pub fn updateNav(
         if (elf_file.sections.items(.shdr)[shndx].sh_flags & elf.SHF_TLS != 0)
             try self.updateTlv(elf_file, pt, nav_index, sym_index, shndx, code)
         else
-            try self.updateNavCode(elf_file, pt, nav_index, sym_index, shndx, code, elf.STT_OBJECT);
+            try self.updateNavCode(elf_file, pt, nav_index, sym_index, shndx, code, elf.STT_OBJECT, .@"1");
 
         if (debug_wip_nav) |*wip_nav| self.dwarf.?.finishWipNav(pt, nav_index, wip_nav) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.AlreadyReported => |e| return e,
@@ -2359,6 +2365,8 @@ const AvMetadata = struct {
     exports: std.ArrayList(Symbol.Index) = .empty,
     /// Set to true if the AV has been initialized and allocated.
     allocated: bool = false,
+    /// Only used for `Uav`s: the `Zcu.generation` in which it was generated.
+    generation: u32 = 0,
 };
 
 fn checkNavAllocated(pt: Zcu.PerThread, index: InternPool.Nav.Index, meta: AvMetadata) void {

@@ -313,3 +313,152 @@ test "@memset of a slice of structs keeps every field the fill loop stores" {
         try expect(e.b == 103);
     }
 }
+
+test "@memset a slice with every register in use" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn fill(pad: u64, slice: []u32, values: *const [9]u64) u64 {
+            const v0 = values[0];
+            const v1 = values[1];
+            const v2 = values[2];
+            const v3 = values[3];
+            const v4 = values[4];
+            const v5 = values[5];
+            const v6 = values[6];
+            const v7 = values[7];
+            const v8 = values[8];
+            @memset(slice, 1);
+            return pad +% v0 +% v1 +% v2 +% v3 +% v4 +% v5 +% v6 +% v7 +% v8;
+        }
+    };
+    var array: [3]u32 = @splat(0);
+    const values: [9]u64 = @splat(1);
+    try expect(S.fill(1, &array, &values) == 10);
+    try expect(array[0] == 1 and array[1] == 1 and array[2] == 1);
+}
+
+test "@memset an array field with every register in use" {
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+
+    const S = struct {
+        const Holder = extern struct { head: u8, array: [3]u32 };
+
+        noinline fn fill(pad: u64, holder: *Holder, keep: u64, values: *const [10]u64) u64 {
+            const v0 = values[0];
+            const v1 = values[1];
+            const v2 = values[2];
+            const v3 = values[3];
+            const v4 = values[4];
+            const v5 = values[5];
+            const v6 = values[6];
+            const v7 = values[7];
+            const v8 = values[8];
+            const v9 = values[9];
+            @memset(&holder.array, 1);
+            return pad +% keep +% v0 +% v1 +% v2 +% v3 +% v4 +% v5 +% v6 +% v7 +% v8 +% v9;
+        }
+    };
+    var holder: S.Holder = .{ .head = 0, .array = @splat(0) };
+    const values: [10]u64 = @splat(1);
+    try expect(S.fill(1, &holder, 1, &values) == 12);
+    try expect(holder.array[0] == 1 and holder.array[1] == 1 and holder.array[2] == 1);
+}
+
+noinline fn memsetWithLiveValues(items: []u32, fill: u32, p: *const [9]u64) u64 {
+    const a = p[0];
+    const b = p[1];
+    const c = p[2];
+    const d = p[3];
+    const e = p[4];
+    const f = p[5];
+    const g = p[6];
+    const h = p[7];
+    const i = p[8];
+    @memset(items, fill);
+    return a +% b *% 3 +% c *% 5 +% d *% 7 +% e *% 11 +% f *% 13 +% g *% 17 +% h *% 19 +% i *% 23;
+}
+
+test "@memset of an empty slice keeps the values around it" {
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    var buf: [3]u32 = @splat(0);
+    var len: usize = 0;
+    _ = &len;
+    const values: [9]u64 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    try expect(memsetWithLiveValues(buf[0..len], 9, &values) == 661);
+    len = 3;
+    try expect(memsetWithLiveValues(buf[0..len], 9, &values) == 661);
+    try expect(buf[0] == 9 and buf[1] == 9 and buf[2] == 9);
+}
+
+test "@memset slices to values whose bytes are all the same" {
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn fill(comptime T: type, comptime value: T, slice: []T) void {
+            @memset(slice, value);
+        }
+        fn check(comptime T: type, comptime value: T, before: T) !void {
+            var array: [35]T = undefined;
+            for (0..34) |len| {
+                @memset(&array, before);
+                fill(T, value, array[1..][0..len]);
+                try expect(array[0] == before);
+                for (array[1..][0..len]) |elem| try expect(elem == value);
+                for (array[1 + len ..]) |elem| try expect(elem == before);
+            }
+        }
+    };
+    try S.check(u8, 7, 1);
+    try S.check(u16, 0, 0x1234);
+    try S.check(u16, 0x7171, 0x1234);
+    try S.check(i16, -1, 0x1234);
+    try S.check(i16, 0xab, 0x1234);
+    try S.check(u31, 0, 0x12345678);
+    try S.check(u32, 0x01010101, 0);
+    try S.check(u32, 0x01010102, 0);
+    try S.check(u32, 0x01000101, 0);
+    try S.check(i32, -1, 0);
+    try S.check(f32, 0, 1.5);
+    try S.check(u33, 0, 1);
+    try S.check(u64, 0, 0x123456789abcdef0);
+    try S.check(u64, 0xffffffff, 0);
+    try S.check(i64, -1, 0);
+    try S.check(?*u8, null, @ptrFromInt(0x1000));
+    try S.check(u128, 0, 1);
+    try S.check(u128, 0x0101010101010101, 1);
+}
+
+test "@memset slices to undefined" {
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_spirv) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn fill(comptime T: type, slice: []T) void {
+            @memset(slice, undefined);
+        }
+        fn check(comptime T: type) !void {
+            var bytes: [20 * @sizeOf(T)]u8 align(@alignOf(T)) = undefined;
+            const array: *[20]T = @ptrCast(&bytes);
+            for (0..19) |len| {
+                @memset(&bytes, 0x11);
+                fill(T, array[1..][0..len]);
+                for (bytes[0..@sizeOf(T)]) |byte| try expect(byte == 0x11);
+                const filled = bytes[@sizeOf(T)..][0 .. len * @sizeOf(T)];
+                if (builtin.mode == .debug or builtin.mode == .safe)
+                    for (filled) |byte| try expect(byte == 0xaa);
+                for (bytes[(1 + len) * @sizeOf(T) ..]) |byte| try expect(byte == 0x11);
+            }
+        }
+    };
+    try S.check(u8);
+    try S.check(u32);
+    try S.check([3]u8);
+    try S.check([4]u64);
+    try S.check(extern struct { a: u8, b: u64 });
+    try S.check(struct { a: [100]u8, b: u32 });
+}

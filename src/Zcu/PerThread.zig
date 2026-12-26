@@ -388,6 +388,8 @@ fn workerUpdateFile(
         .zon => return, // ZON can't import anything so we're done
     }
 
+    if (file.imports_discovered) return; // the file did not change
+
     // Discover all imports in the file. Imports of modules we ignore for now since we don't
     // know which module we're in, but imports of file paths might need us to queue up other
     // AstGen jobs.
@@ -397,6 +399,8 @@ fn workerUpdateFile(
         const extra = zir.extraData(Zir.Inst.Imports, imports_index);
         var import_i: u32 = 0;
         var extra_index = extra.end;
+        var failed = false;
+        defer file.imports_discovered = !failed;
 
         while (import_i < extra.data.imports_len) : (import_i += 1) {
             const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
@@ -413,6 +417,7 @@ fn workerUpdateFile(
                 },
             } else |err| switch (err) {
                 error.OutOfMemory => {
+                    failed = true;
                     comp.mutex.lockUncancelable(io);
                     defer comp.mutex.unlock(io);
                     comp.setAllocFailure();
@@ -1017,6 +1022,8 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
         // namespace contents). We must do this after updating ZIR refs above, since `scanNamespace`
         // calls will track some instructions.
         try pt.updateFileRootStructType(file_index);
+
+        if (zcu.references) |*refs| try refs.fileChanges(gpa, file_index);
     }
 }
 
@@ -1373,7 +1380,10 @@ pub fn ensureTypeLayoutUpToDate(
     assert(!zcu.analysis_in_progress.contains(anal_unit));
 
     const was_outdated: bool = outdated: {
-        if (zcu.clearOutdatedState(anal_unit)) break :outdated true;
+        if (zcu.clearOutdatedState(anal_unit)) {
+            try zcu.layout_changes.add(gpa, comp.io, ty.toIntern(), zcu.generation);
+            break :outdated true;
+        }
         if (ip.setWantTypeLayout(comp.io, ty.toIntern())) {
             // We'll analyze the layout for the first time, but if this is a struct type then its
             // default field values also need to be analyzed.
@@ -1883,6 +1893,17 @@ fn analyzeNavVal(
         }
     }
 
+    const new_resolved: InternPool.Nav.Resolved = .{
+        .type = nav_ty.toIntern(),
+        .@"align" = modifiers.@"align",
+        .@"linksection" = modifiers.@"linksection",
+        .@"addrspace" = modifiers.@"addrspace",
+        .@"const" = is_const,
+        .@"threadlocal" = zir_decl.is_threadlocal,
+        .is_extern_decl = zir_decl.linkage == .@"extern",
+        .value = nav_val.toIntern(),
+    };
+
     // We're about to resolve the value of the Nav. This causes the information about what the value
     // was last update to be lost; therefore, if the `nav_ty` is currently out of date, it would
     // incorrectly think it was unchanged when eventually analyzed. To avoid this, we need to detect
@@ -1901,8 +1922,9 @@ fn analyzeNavVal(
         }
         const type_outdated: bool = type_outdated: {
             if (prev_type_failed) break :type_outdated true;
-            const r = old_nav.resolved orelse break :type_outdated true;
-            break :type_outdated r.type != nav_ty.toIntern();
+            var r = old_nav.resolved orelse break :type_outdated true;
+            r.value = new_resolved.value;
+            break :type_outdated !std.meta.eql(r, new_resolved);
         };
         if (type_outdated) {
             try zcu.markDependeeOutdated(.marked_po, .{ .nav_ty = nav_id });
@@ -1910,16 +1932,7 @@ fn analyzeNavVal(
             try zcu.markPoDependeeUpToDate(.{ .nav_ty = nav_id });
         }
     }
-    ip.resolveNav(io, nav_id, .{
-        .type = nav_ty.toIntern(),
-        .@"align" = modifiers.@"align",
-        .@"linksection" = modifiers.@"linksection",
-        .@"addrspace" = modifiers.@"addrspace",
-        .@"const" = is_const,
-        .@"threadlocal" = zir_decl.is_threadlocal,
-        .is_extern_decl = zir_decl.linkage == .@"extern",
-        .value = nav_val.toIntern(),
-    });
+    ip.resolveNav(io, nav_id, new_resolved);
 
     if (zir_decl.linkage == .@"export") {
         const export_src = block.src(.{ .token_offset = @fromBackingInt(@intCast(@intFromBool(zir_decl.is_pub))) });
@@ -1943,8 +1956,9 @@ fn analyzeNavVal(
         try zcu.ensureFuncBodyAnalysisQueued(nav_val.toIntern());
     }
 
+    // How the value may be used also depends on the other fields, for example on `const`.
     return if (old_nav.resolved) |old_resolved| .{
-        .val_changed = old_resolved.value != nav_val.toIntern(),
+        .val_changed = !std.meta.eql(old_resolved, new_resolved),
     } else .{
         .val_changed = true,
     };
@@ -2143,8 +2157,7 @@ fn analyzeNavType(
 
     const resolved_ty: Type = ty: {
         const uncoerced_type_ref = try sema.resolveInlineBody(&block, type_body, inst_resolved.inst);
-        const type_ref = try sema.coerce(&block, .type, uncoerced_type_ref, ty_src);
-        break :ty .fromInterned(type_ref.toInterned().?);
+        break :ty try sema.analyzeAsType(&block, ty_src, .type, uncoerced_type_ref);
     };
 
     try sema.ensureLayoutResolved(resolved_ty, block.nodeOffset(.zero), if (zir_decl.kind == .@"var") .variable else .constant);
@@ -2351,11 +2364,12 @@ fn finishDeferredFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index) (Allo
 }
 
 /// Signals the dependers of `func_index`'s inlinable AIR, whose hash was `old_air_hash` before
-/// the function was analyzed again, mirroring its IES: they are outdated if the AIR changed.
+/// the function was analyzed again, mirroring its IES: they are outdated if the AIR changed, or
+/// if the code generated from it may have (see `Zcu.inline_context_generation`).
 fn signalFuncAir(pt: Zcu.PerThread, func_index: InternPool.Index, old_air_hash: ?u64) Allocator.Error!void {
     const zcu = pt.zcu;
     const new_air_hash: ?u64 = if (zcu.inline_cache.get(func_index)) |cached| cached.hash else null;
-    if (old_air_hash != new_air_hash) {
+    if (old_air_hash != new_air_hash or zcu.inline_context_generation == zcu.generation) {
         try zcu.markDependeeOutdated(.marked_po, .{ .func_air = func_index });
     } else {
         try zcu.markPoDependeeUpToDate(.{ .func_air = func_index });
@@ -2378,7 +2392,11 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
     const dump_llvm_ir = build_options.enable_debug_extensions and (comp.verbose_llvm_ir != null or comp.verbose_llvm_bc != null);
 
     if (comp.bin_file != null or zcu.llvm_object != null or dump_air or dump_llvm_ir) {
-        if (pt.inlineMode(func.owner_nav)) |mode| try pt.inlineCalls(func_index, &air, mode);
+        var uninlined_air = if (pt.inlineMode(func.owner_nav)) |mode|
+            try pt.inlineCalls(func_index, &air, mode)
+        else
+            null;
+        defer if (uninlined_air) |*original| original.deinit(gpa);
         try pt.signalFuncAir(func_index, old_air_hash);
 
         zcu.codegen_prog_node.increaseEstimatedTotalItems(1);
@@ -2391,7 +2409,8 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
 
         // Begin the codegen task. If the codegen/link queue is backed up, this might
         // block until the linker is able to process some tasks.
-        const codegen_task = try zcu.codegen_task_pool.start(zcu, func_index, &air, disown_air);
+        const codegen_task = try zcu.codegen_task_pool.start(zcu, func_index, &air, uninlined_air, disown_air);
+        uninlined_air = null;
         if (disown_air) air_owned = false;
 
         try comp.link_queue.enqueueZcu(comp, pt.tid, .{ .link_func = codegen_task });
@@ -2400,17 +2419,7 @@ fn finishFuncBody(pt: Zcu.PerThread, func_index: InternPool.Index, air_arg: Air,
 
 /// How `Air.Inline` should run on the functions of `nav`'s module, or `null` if it should not.
 fn inlineMode(pt: Zcu.PerThread, nav: InternPool.Nav.Index) ?Air.Inline.Mode {
-    const zcu = pt.zcu;
-    if (!codegen.wantsInlining(pt, nav)) return null;
-    if (zcu.comp.debug_auto_inline) |override| return switch (override) {
-        .off => null,
-        .on => |mode| mode,
-    };
-    return switch (zcu.navFileScope(nav).mod.?.optimize_mode) {
-        // Inlining makes stepping through code in a debugger confusing.
-        .debug => null,
-        .safe, .fast, .small => .{ .threshold = Air.Inline.default_threshold },
-    };
+    return .init(pt.zcu, pt.zcu.navFileScope(nav).mod.?);
 }
 
 /// The deepest that `inlineCalls` analyzes callees ahead of their callers, which bounds its
@@ -2418,7 +2427,7 @@ fn inlineMode(pt: Zcu.PerThread, nav: InternPool.Nav.Index) ?Air.Inline.Mode {
 const max_inline_depth = 32;
 
 /// Runs `Air.Inline` on `air`, the AIR of `func_index`, and caches the result for its callers.
-fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode: Air.Inline.Mode) (Allocator.Error || Io.Cancelable)!void {
+fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode: Air.Inline.Mode) (Allocator.Error || Io.Cancelable)!?Air {
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const gpa = zcu.gpa;
@@ -2440,7 +2449,9 @@ fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode:
         zcu.inline_depth += 1;
         defer zcu.inline_depth -= 1;
         for (callees) |callee| {
-            if (callee == func_index or zcu.inline_cache.contains(callee)) continue;
+            if (callee == func_index) continue;
+            // In an incremental update the cached AIR may be from before the update.
+            if (!comp.config.incremental and zcu.inline_cache.contains(callee)) continue;
             pt.ensureFuncBodyUpToDate(callee, &reason) catch |err| switch (err) {
                 // The callee's own analysis reports it.
                 error.AnalysisFail => {},
@@ -2454,7 +2465,10 @@ fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode:
 
     var inlined: std.ArrayList(InternPool.Index) = .empty;
     defer inlined.deinit(gpa);
-    try Air.Inline.run(pt, func_index, air, &zcu.inline_cache, mode, stats, &inlined);
+    const target = &zcu.navFileScope(zcu.funcInfo(func_index).owner_nav).mod.?.resolved_target.result;
+    const preserve_original = target_util.zigBackend(target, comp.config.use_llvm) == .stage2_x86_64;
+    var original = try Air.Inline.run(pt, func_index, air, &zcu.inline_cache, mode, stats, &inlined, preserve_original);
+    errdefer if (original) |*backup| backup.deinit(gpa);
     if (comp.config.incremental) {
         const unit: AnalUnit = .wrap(.{ .func = func_index });
         for (inlined.items) |callee| try pt.addDependency(unit, .{ .func_air = callee });
@@ -2463,6 +2477,7 @@ fn inlineCalls(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, mode:
         errdefer cached.destroy(gpa);
         try zcu.inline_cache.putNoClobber(gpa, func_index, cached);
     }
+    return original;
 }
 
 /// The given file has been modified on this incremental update, so if it has a populated root
@@ -2764,6 +2779,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
         const file_index = zcu.module_roots.get(mod).?.unwrap() orelse continue;
         const file = zcu.fileByIndex(file_index);
 
+        if (file.mod != mod) file.unloadImports(gpa);
         file.mod = mod;
         file.sub_file_path = mod.root_src_path;
 
@@ -2797,34 +2813,19 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
         const extra = zir.extraData(Zir.Inst.Imports, imports_index);
         var extra_index = extra.end;
         try zcu.alive_files.ensureUnusedCapacity(gpa, extra.data.imports_len);
-        for (0..extra.data.imports_len) |_| {
+        if (file.imports == null) file.imports = try pt.resolveImports(file);
+        for (file.imports.?) |import| {
             const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
             extra_index = item.end;
-            const import_path = zir.nullTerminatedString(item.data.name);
-
-            if (std.mem.eql(u8, import_path, "builtin")) {
-                // We've not necessarily generated builtin modules yet, so `doImport` could fail. Instead,
-                // create the module here. Then, since we know that `builtin.zig` doesn't have an error and
-                // has no imports other than 'std', we can just continue onto the next import.
-                const res = try pt.updateBuiltinModule(file.mod.?.getBuiltinOptions(comp.config));
-                const gop = zcu.alive_files.getOrPutAssumeCapacity(res.file);
-                if (!gop.found_existing) gop.value_ptr.* = .{ .import = .{
-                    .importer = file_idx,
-                    .tok = item.data.token,
-                    .module = res.module_root,
-                } };
-                continue;
-            }
-
-            const res = pt.doImport(file, import_path) catch |err| switch (err) {
-                error.OutOfMemory => |e| return e,
-                error.ModuleNotFound => {
+            const res = switch (import) {
+                .file => |res| res,
+                .module_not_found => {
                     // It'd be nice if this were a file-level error, but allowing this turns out to
                     // be quite important in practice, e.g. for optional dependencies whose import
                     // is behind a comptime condition. So, the error here happens in `Sema` instead.
                     continue;
                 },
-                error.IllegalZigImport => {
+                .illegal_zig_import => {
                     try zcu.failed_imports.append(gpa, .{
                         .file_index = file_idx,
                         .import_string = item.data.name,
@@ -2836,16 +2837,16 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
             };
 
             // If the import was not of a module, we propagate our own module.
-            const imported_mod = res.module_root orelse file.mod.?;
-            const imported_file = zcu.fileByIndex(res.file);
+            const imported_mod = res.module orelse file.mod.?;
+            const imported_file = zcu.fileByIndex(res.index);
 
             const imported_ref: Zcu.File.Reference = .{ .import = .{
                 .importer = file_idx,
                 .tok = item.data.token,
-                .module = res.module_root,
+                .module = res.module,
             } };
 
-            const gop = zcu.alive_files.getOrPutAssumeCapacity(res.file);
+            const gop = zcu.alive_files.getOrPutAssumeCapacity(res.index);
             if (gop.found_existing) {
                 // This means `imported_file.mod` is already populated. If it doesn't match
                 // `imported_mod`, then this file exists in multiple modules.
@@ -2858,7 +2859,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
                     // have a huge number of them by transitive imports, so just reporting this one
                     // hopefully keeps the error focused.
                     zcu.multi_module_err = .{
-                        .file = res.file,
+                        .file = res.index,
                         .modules = .{ imported_file.mod.?, imported_mod },
                         .refs = .{ gop.value_ptr.*, imported_ref },
                     };
@@ -2869,7 +2870,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
                 }
                 continue;
             }
-            // We're the first thing we've found referencing `res.file`.
+            // We're the first thing we've found referencing `res.index`.
             gop.value_ptr.* = imported_ref;
             if (imported_file.mod) |m| {
                 if (m == imported_mod) {
@@ -2887,6 +2888,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
                         // invalidate everything.
                         imported_file.module_changed = true;
                     }
+                    imported_file.unloadImports(gpa);
                     imported_file.mod = imported_mod;
                     imported_file.sub_file_path = sub_path;
                 },
@@ -2904,6 +2906,41 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
     }
 
     return any_fatal_files;
+}
+
+/// The result is for `Zcu.File.imports`.
+/// Asserts that `file` has imports, and that its `mod` is up-to-date.
+fn resolveImports(pt: Zcu.PerThread, file: *Zcu.File) Allocator.Error![]const Zcu.File.Import {
+    const comp = pt.zcu.comp;
+    const gpa = comp.gpa;
+
+    const zir = &file.zir.?;
+    const extra = zir.extraData(Zir.Inst.Imports, zir.extra[@backingInt(Zir.ExtraIndex.imports)]);
+    const imports = try gpa.alloc(Zcu.File.Import, extra.data.imports_len);
+    errdefer gpa.free(imports);
+
+    var extra_index = extra.end;
+    for (imports) |*import| {
+        const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
+        extra_index = item.end;
+        const import_path = zir.nullTerminatedString(item.data.name);
+
+        if (std.mem.eql(u8, import_path, "builtin")) {
+            // We've not necessarily generated builtin modules yet, so `doImport` could fail. Instead,
+            // create the module here.
+            const res = try pt.updateBuiltinModule(file.mod.?.getBuiltinOptions(comp.config));
+            import.* = .{ .file = .{ .index = res.file, .module = res.module_root } };
+            continue;
+        }
+        import.* = if (pt.doImport(file, import_path)) |res|
+            .{ .file = .{ .index = res.file, .module = res.module_root } }
+        else |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            error.ModuleNotFound => .module_not_found,
+            error.IllegalZigImport => .illegal_zig_import,
+        };
+    }
+    return imports;
 }
 
 /// Ensures that the `@import("builtin")` module corresponding to `opts` is available in
@@ -3554,6 +3591,7 @@ fn analyzeFuncBodyInner(
         ) |inst, comptime_arg| {
             if (comptime_arg == .none) continue;
             sema.inst_map.putAssumeCapacityNoClobber(inst, Air.internedToRef(comptime_arg));
+            try sema.declareValueLayoutDependencies(comptime_arg, inner_block.nodeOffset(.zero));
         }
     }
 
@@ -3580,6 +3618,7 @@ fn analyzeFuncBodyInner(
         const param_ty_src = inner_block.src(.{ .func_decl_param_ty = @intCast(zir_param_index) });
 
         try sema.ensureLayoutResolved(param_ty, param_ty_src, .parameter);
+        try sema.declareValueLayoutDependencies(param_ty.toIntern(), param_ty_src);
         if (try param_ty.onePossibleValue(pt)) |opv| {
             gop.value_ptr.* = .fromValue(opv);
             continue;
@@ -3770,7 +3809,13 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
 
-    if (zcu.single_exports.count() == 0 and zcu.multi_exports.count() == 0) {
+    if (zcu.comp.check_incremental) try zcu.checkReferences();
+
+    // All exports are checked again below. An export can collide or not without a change to its unit.
+    for (zcu.failed_exports.values()) |msg| msg.destroy(gpa);
+    zcu.failed_exports.clearRetainingCapacity();
+
+    if (zcu.single_exports.count() == 0 and zcu.multi_exports.count() == 0 and !zcu.linker_has_exports) {
         // We can avoid a call to `resolveReferences` in this case.
         return;
     }
@@ -3778,16 +3823,14 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     var alive_exports: std.ArrayList(Zcu.Export.Index) = .empty;
     defer alive_exports.deinit(gpa);
 
-    const unit_references = try zcu.resolveReferences();
-
     try alive_exports.ensureUnusedCapacity(gpa, zcu.single_exports.count());
     for (zcu.single_exports.keys(), zcu.single_exports.values()) |exporter, export_idx| {
-        if (!unit_references.contains(exporter)) continue;
+        if (!try zcu.isReachable(exporter)) continue;
         alive_exports.appendAssumeCapacity(export_idx);
     }
 
     for (zcu.multi_exports.keys(), zcu.multi_exports.values()) |exporter, info| {
-        if (!unit_references.contains(exporter)) continue;
+        if (!try zcu.isReachable(exporter)) continue;
         try alive_exports.ensureUnusedCapacity(gpa, info.len);
         for (0..info.len) |off| {
             const export_idx: Zcu.Export.Index = @fromBackingInt(@intCast(info.index + off));
@@ -3835,6 +3878,7 @@ pub fn processExports(pt: Zcu.PerThread) (Allocator.Error || Io.Cancelable)!void
     // implementations would have to handle that case. This early return avoids that.
     if (zcu.comp.anyErrors()) return;
 
+    zcu.linker_has_exports = alive_exports.items.len > 0;
     if (zcu.llvm_object) |llvm_object| {
         llvm_object.updateExports(alive_exports.items) catch |err| switch (err) {
             else => |e| return e,
@@ -4585,7 +4629,7 @@ pub const RunCodegenError = Io.Cancelable || error{AlreadyReported};
 /// However, if the codegen backend does not support `Zcu.Feature.separate_thread`, then
 /// `Compilation.processOneJob` will immediately await the result of the linker task, meaning the
 /// pipeline becomes effectively single-threaded.
-pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) RunCodegenError!codegen.AnyMir {
+pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air, uninlined_air: ?*Air) RunCodegenError!codegen.AnyMir {
     const zcu = pt.zcu;
     const comp = zcu.comp;
     const io = comp.io;
@@ -4595,7 +4639,18 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Ru
 
     var timer = comp.startTimer();
 
-    const codegen_result = runCodegenInner(pt, func_index, air);
+    var codegen_result = runCodegenInner(pt, func_index, air);
+    if (comptime dev.env.supports(.x86_64_backend)) {
+        if (uninlined_air) |original| if (codegen_result) |*mir| {
+            // Keep the original calls when inlining would put a probed stack
+            // allocation in the caller. That allocation would stay live across
+            // calls, including every level of a recursive path.
+            if (mir.x86_64.requires_stack_probe) {
+                mir.deinit(zcu);
+                codegen_result = runCodegenInner(pt, func_index, original);
+            }
+        } else |_| {};
+    }
 
     if (timer.finish(io)) |ns_codegen| report_time: {
         const ip = &zcu.intern_pool;
@@ -4662,6 +4717,11 @@ fn runCodegenInner(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) e
     tracy_trace.addTextFmt("func_ip_index={d}", .{func_index});
 
     Air.Verify.run(pt, func_index, air);
+
+    if (codegen.wantsForwarding(pt, nav)) {
+        try Air.Forward.run(pt, air);
+        Air.Verify.run(pt, func_index, air);
+    }
 
     if (codegen.legalizeFeatures(pt, nav)) |features| {
         try air.legalize(pt, features);

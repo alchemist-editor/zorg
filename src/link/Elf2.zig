@@ -132,6 +132,8 @@ next_version_id: u16,
 /// We use a separate hash map for this data rather than storing it in `navs` etc to save memory,
 /// because the vast majority of nodes which can export global symbols actually will not.
 node_global_symbols: std.array_hash_map.Auto(MappedFile.Node.Index, Symbol.Global.Index),
+/// The global symbols which the ZCU exports, so that an incremental update can take an export back.
+exported_globals: std.array_hash_map.Auto(Symbol.Global.Index, ExportedGlobal),
 /// See the definition of `DsoGlobals`.
 dso_globals: DsoGlobals,
 
@@ -195,6 +197,8 @@ uavs: std.array_hash_map.Auto(InternPool.Index, struct {
     /// The start index of the contiguous sequence of symbol relocations in this UAV.
     first_symbol_reloc: SymbolReloc.Index,
     // No `first_got_reloc` field because a UAV never contains GOT relocations.
+    /// The `Zcu.generation` in which the contents of this UAV were last generated.
+    generation: u32,
 }),
 lazy: std.EnumArray(link.File.LazySymbol.Kind, struct {
     map: std.array_hash_map.Auto(InternPool.Index, struct {
@@ -1233,6 +1237,8 @@ const SymbolReloc = struct {
     /// statically resolve the relocation.
     rela_index: Section.RelaIndex.Optional,
     result: enum(u8) { ok, overflowed, misaligned },
+    /// Whether the relocation is fine without a definition of `target`, unlike others with that target.
+    is_weak_use: bool = false,
 
     /// Determines the section in which this relocation will be placed if it is outstanding.
     ///
@@ -2102,6 +2108,8 @@ const GotReloc = struct {
     addend: i64,
     type: GotReloc.Type,
     result: enum(u8) { ok, overflowed, misaligned },
+    /// See `SymbolReloc.is_weak_use`.
+    is_weak_use: bool = false,
 
     /// `GotReloc.Type` has the same structure as `SymbolReloc.Type`, just with different `Target`
     /// and `Special` enums---consult doc comments on `SymbolReloc.Type` for an overview.
@@ -2764,11 +2772,26 @@ fn addGlobalSymbol(elf: *Elf, opts: Symbol.Global.AddOptions) (error{
         if (opts.shndx == .UNDEF) {
             // We are not defining the symbol, so we won't set its value and we should only
             // update its bind if it is undefined and we won't weaken it.
-            if (!gsi.defined(elf) and
-                gsi.ptr(elf).status.bind == .weak and
-                opts.bind == .strong)
-            {
-                elf.setGlobalSymbolBind(gsi, .strong);
+            if (!gsi.defined(elf)) {
+                if (gsi.ptr(elf).status.bind == .weak and opts.bind == .strong) {
+                    elf.setGlobalSymbolBind(gsi, .strong);
+                }
+                switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
+                    inline else => |sym| {
+                        var info = elf.targetLoad(&sym.info);
+                        info.type = mergeUndefinedType(info.type, opts.type);
+                        elf.targetStore(&sym.info, info);
+                    },
+                }
+            }
+            // The export which defines the symbol now may go away in a later update.
+            if (elf.exported_globals.getPtr(gsi)) |exported| {
+                const base = &exported.base;
+                base.visibility = strictestVisibility(base.visibility, opts.visibility);
+                if (base.shndx == .UNDEF) {
+                    if (opts.bind == .strong) base.bind = .strong;
+                    base.type = mergeUndefinedType(base.type, opts.type);
+                }
             }
         } else if (!gsi.defined(elf)) {
             elf.setGlobalSymbolBind(gsi, opts.bind);
@@ -2934,6 +2957,9 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
     const gsi = orig_gsi.resolveAlias(elf);
 
     const maybe_alias_gsi = gsi.findAliaser(elf);
+
+    try elf.ensureTargetDsoRelocCapacity(gsi);
+    if (maybe_alias_gsi) |alias_gsi| try elf.ensureTargetDsoRelocCapacity(alias_gsi);
 
     var apply_relocs: bool = force_apply_relocs;
 
@@ -3298,6 +3324,11 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
         if (maybe_alias_gsi) |alias_gsi| {
             alias_gsi.deleteDynamicTargetRelocs(elf);
         }
+    } else {
+        gsi.addDynamicTargetRelocs(elf);
+        if (maybe_alias_gsi) |alias_gsi| {
+            alias_gsi.addDynamicTargetRelocs(elf);
+        }
     }
 
     if (apply_relocs) {
@@ -3307,6 +3338,153 @@ fn updateGlobalDynamic(elf: *Elf, orig_gsi: Symbol.Global.Index, force_apply_rel
         }
     }
 }
+/// What a global symbol is according to everything other than the exports of the ZCU: the inputs, the
+/// symbols which the linker defines, and the uses.
+const GlobalState = struct {
+    node: MappedFile.Node.Index.Optional,
+    /// Relative to the address of `node`.
+    value: u64,
+    size: u64,
+    type: std.elf.STT,
+    bind: Symbol.Global.Bind,
+    visibility: std.elf.STV,
+    /// `.UNDEF` if nothing else defines the symbol.
+    shndx: Section.Index,
+    is_default_version: bool,
+
+    /// Nothing else has mentioned the symbol. It is weak because nothing requires a definition.
+    const unused: GlobalState = .{
+        .node = .none,
+        .value = 0,
+        .size = 0,
+        .type = .NOTYPE,
+        .bind = .weak,
+        .visibility = .DEFAULT,
+        .shndx = .UNDEF,
+        .is_default_version = false,
+    };
+
+    fn nodeAddr(node: MappedFile.Node.Index.Optional, elf: *Elf) u64 {
+        return switch (elf.getNode(node.unwrap() orelse return 0)) {
+            .input_section => |isi| isi.ptr(elf).vaddr,
+            .section, .section_manual_size => |shndx| shndx.vaddr(elf),
+            else => unreachable, // only an export defines a global in any other node
+        };
+    }
+
+    fn get(elf: *Elf, gsi: Symbol.Global.Index) GlobalState {
+        const symtab_index = gsi.ptr(elf).symtab_index;
+        const defined = gsi.defined(elf);
+        const node = symtab_index.ptr(elf).node;
+        switch (elf.symPtr(symtab_index)) {
+            inline else => |sym| return .{
+                .node = node,
+                // An undefined symbol has the address and size of its copy relocation, if any.
+                .value = if (defined) elf.targetLoad(&sym.value) -% nodeAddr(node, elf) else 0,
+                .size = if (defined) elf.targetLoad(&sym.size) else 0,
+                .type = elf.targetLoad(&sym.info).type,
+                .bind = gsi.ptr(elf).status.bind,
+                .visibility = elf.targetLoad(&sym.other).visibility,
+                .shndx = .fromSection(elf.targetLoad(&sym.shndx)),
+                .is_default_version = gsi.isDefaultDefinition(elf),
+            },
+        }
+    }
+};
+
+/// A global symbol which the ZCU exports.
+const ExportedGlobal = struct {
+    /// What the symbol becomes when the ZCU does not export it any more.
+    base: GlobalState,
+    /// The export, as it was applied to the symbol.
+    definition: Definition,
+    /// `false` if another definition has priority over the export.
+    is_definition: bool,
+
+    /// Values are compared to find out what has changed.
+    const Definition = struct {
+        name: InternPool.NullTerminatedString,
+        exported: Zcu.Exported,
+        bind: Symbol.Global.Bind,
+        visibility: std.elf.STV,
+        node: MappedFile.Node.Index.Optional,
+        size: u64,
+        type: std.elf.STT,
+        shndx: Section.Index,
+    };
+};
+
+/// Makes `gsi` what it is without the export of the ZCU. `new_visibility` is that of the export which is
+/// going to replace it, or `.DEFAULT`.
+///
+/// As for `setGlobalSymbolValue`, the caller must call `updateGlobalDynamic` afterwards.
+fn removeGlobalExport(
+    elf: *Elf,
+    gsi: Symbol.Global.Index,
+    old: *const ExportedGlobal,
+    new_visibility: std.elf.STV,
+) Error!void {
+    const gpa = elf.base.comp.gpa;
+    const base = &old.base;
+
+    if (gsi.isDefaultDefinition(elf) and !base.is_default_version) {
+        const adapter: Symbol.Global.DefaultVersionAdapter = .{ .elf = elf };
+        if (elf.default_version_globals.getIndexAdapted(gsi.name(elf), adapter)) |index| {
+            if (elf.default_version_globals.keys()[index] == gsi) {
+                elf.default_version_globals.swapRemoveAt(index);
+            }
+        }
+        const new_name = try std.fmt.allocPrint(gpa, "{s}@{s}", .{ gsi.name(elf), gsi.version(elf).? });
+        defer gpa.free(new_name);
+        const new_strtab_name = try elf.string(.strtab, new_name);
+        switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
+            inline else => |sym| elf.targetStore(&sym.name, @backingInt(new_strtab_name)),
+        }
+    }
+
+    if (old.is_definition) {
+        try elf.node_global_symbols.ensureUnusedCapacity(gpa, 1);
+        elf.setGlobalSymbolBind(gsi, base.bind);
+        try elf.setGlobalSymbolValue(gsi, .{
+            .node = base.node,
+            .value = GlobalState.nodeAddr(base.node, elf) +% base.value,
+            .size = base.size,
+            .type = base.type,
+            .shndx = base.shndx,
+        });
+    }
+
+    const old_visibility: std.elf.STV = switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
+        inline else => |sym| elf.targetLoad(&sym.other).visibility,
+    };
+    // Only ever make the symbol more visible. `mergeGlobalSymbolVisibility` does the opposite.
+    const visibility = visibility: {
+        const wanted = strictestVisibility(base.visibility, new_visibility);
+        break :visibility if (strictestVisibility(old_visibility, wanted) == old_visibility) wanted else base.visibility;
+    };
+    switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
+        inline else => |sym| elf.targetStore(&sym.other, .{ .visibility = visibility }),
+    }
+    if (elf.ehdrType() == .REL) return;
+    switch (old_visibility) {
+        .DEFAULT, .PROTECTED => {},
+        .HIDDEN, .INTERNAL => switch (visibility) {
+            .HIDDEN, .INTERNAL => {},
+            .DEFAULT, .PROTECTED => try elf.moveUndemotedGlobal(gsi),
+        },
+    }
+}
+
+/// Ensures that `.rela.dyn` has capacity for everything in it which depends on `gsi`. If the symbol was
+/// defined or undefined by an incremental update, then that may be more than before.
+fn ensureTargetDsoRelocCapacity(elf: *Elf, gsi: Symbol.Global.Index) Error!void {
+    if (elf.shndx.dynamic == .UNDEF) return;
+    var len: usize = 5; // a copy relocation, and the GOT entries `symbol`, `tpoff`, `tlsgd0`, `tlsgd1`
+    var ri = gsi.ptr(elf).symtab_index.ptr(elf).first_target_reloc;
+    while (ri != .none) : (ri = ri.get(elf).next) len += 1;
+    try elf.shndx.rela_dyn.relaEnsureAdditionalCapacity(elf, len);
+}
+
 /// Every call to this function *must* be followed by a call to `updateGlobalDynamic` with the
 /// `force_apply_relocs` argument set to `true`. This ensures that the dynamic symbol table is kept
 /// up-to-date, unnecessary PLT entries or copy relocations are removed, and that relocations are
@@ -3318,8 +3496,6 @@ fn setGlobalSymbolValue(elf: *Elf, gsi: Symbol.Global.Index, new: struct {
     type: std.elf.STT,
     shndx: Section.Index,
 }) Error!void {
-    assert(new.shndx != .UNDEF);
-
     const global_ptr = gsi.ptr(elf);
 
     if (global_ptr.symtab_index.ptr(elf).node.unwrap()) |old_node| {
@@ -3399,6 +3575,30 @@ fn setGlobalSymbolBind(
     }
 }
 
+/// The type of an undefined symbol which is used as both `a` and `b`. A function needs a PLT entry, so
+/// that is the type which matters.
+fn mergeUndefinedType(a: std.elf.STT, b: std.elf.STT) std.elf.STT {
+    return if (a == .NOTYPE or (a == .OBJECT and b == .FUNC)) b else a;
+}
+
+/// Whichever of the two is "stricter", with the most strict being INTERNAL, followed by HIDDEN,
+/// PROTECTED, DEFAULT.
+fn strictestVisibility(a: std.elf.STV, b: std.elf.STV) std.elf.STV {
+    return switch (a) {
+        .INTERNAL => .INTERNAL,
+        .HIDDEN => switch (b) {
+            .INTERNAL => .INTERNAL,
+            .HIDDEN, .PROTECTED, .DEFAULT => .HIDDEN,
+        },
+        .PROTECTED => switch (b) {
+            .INTERNAL => .INTERNAL,
+            .HIDDEN => .HIDDEN,
+            .PROTECTED, .DEFAULT => .PROTECTED,
+        },
+        .DEFAULT => b,
+    };
+}
+
 /// When the same global symbol appears in two inputs---even if one symbol is defined and the other
 /// undefined---their visibility values are combined to determine the resulting visibility.
 ///
@@ -3416,26 +3616,7 @@ fn mergeGlobalSymbolVisibility(
         inline else => |sym| elf.targetLoad(&sym.other).visibility,
     };
 
-    // The new visibility is basically whichever of the old and new is "stricter", with the most
-    // strict being INTERNAL, followed by HIDDEN, PROTECTED, DEFAULT.
-    const new_visibility: std.elf.STV = switch (old_visibility) {
-        .INTERNAL => .INTERNAL,
-        .HIDDEN => switch (other_visibility) {
-            .INTERNAL => .INTERNAL,
-            .HIDDEN, .PROTECTED, .DEFAULT => .HIDDEN,
-        },
-        .PROTECTED => switch (other_visibility) {
-            .INTERNAL => .INTERNAL,
-            .HIDDEN => .HIDDEN,
-            .PROTECTED, .DEFAULT => .PROTECTED,
-        },
-        .DEFAULT => switch (other_visibility) {
-            .INTERNAL => .INTERNAL,
-            .HIDDEN => .HIDDEN,
-            .PROTECTED => .PROTECTED,
-            .DEFAULT => .DEFAULT,
-        },
-    };
+    const new_visibility = strictestVisibility(old_visibility, other_visibility);
     switch (elf.symPtr(gsi.ptr(elf).symtab_index)) {
         inline else => |sym| elf.targetStore(
             &sym.other,
@@ -3515,6 +3696,42 @@ fn moveDemotedGlobal(elf: *Elf, gsi: Symbol.Global.Index) void {
                 global_ptr.symtab_index = dest_index;
                 other_gsi.ptr(elf).symtab_index = src_index;
             }
+        },
+    }
+}
+/// The inverse of `moveDemotedGlobal`. The symtab index of a local symbol never changes, so the entry
+/// in the "locals" part stays there, unused.
+fn moveUndemotedGlobal(elf: *Elf, gsi: Symbol.Global.Index) Error!void {
+    assert(elf.ehdrType() != .REL); // demotion only happens when emitting an ELF module
+    const gpa = elf.base.comp.gpa;
+    try elf.symtab.ensureUnusedCapacity(gpa, 1);
+    try Section.Index.symtab.get(elf).ni.ensureMinimumSize(gpa, &elf.mf, switch (elf.shdrPtr(.symtab)) {
+        inline else => |shdr, class| elf.targetLoad(&shdr.size) + @sizeOf(class.ElfN().Sym),
+    });
+    const global_ptr = gsi.ptr(elf);
+    const old_index = global_ptr.symtab_index;
+    const new_index: Symbol.Index = @fromBackingInt(@intCast(elf.symtab.items.len));
+    elf.symtab.appendAssumeCapacity(old_index.ptr(elf).*);
+    old_index.ptr(elf).* = .{ .node = .none, .first_target_reloc = .none };
+    global_ptr.symtab_index = new_index;
+    switch (elf.shdrPtr(.symtab)) {
+        inline else => |shdr, class| {
+            const Sym = class.ElfN().Sym;
+            assert(@backingInt(old_index) < elf.targetLoad(&shdr.info));
+            const old_size = elf.targetLoad(&shdr.size);
+            assert(old_size == @backingInt(new_index) * @sizeOf(Sym));
+            elf.targetStore(&shdr.size, old_size + @sizeOf(Sym));
+            const old_sym = @field(elf.symPtr(old_index), @tagName(class));
+            const new_sym = @field(elf.symPtr(new_index), @tagName(class));
+            new_sym.* = old_sym.*;
+            elf.targetStore(&new_sym.info, .{
+                .type = elf.targetLoad(&old_sym.info).type,
+                .bind = switch (global_ptr.status.bind) {
+                    .strong => .GLOBAL,
+                    .weak => .WEAK,
+                },
+            });
+            old_sym.* = std.mem.zeroes(Sym);
         },
     }
 }
@@ -3652,7 +3869,9 @@ const Symbol = struct {
             any_static_target_relocs: bool,
             any_static_relative_target_relocs: bool,
             any_dynamic_target_relocs: bool,
-            _: u2 = 0,
+            /// Whether an input file requires a definition of the symbol, but does not have one.
+            used_by_input: bool = false,
+            _: u1 = 0,
         },
 
         dynsym_index: u32,
@@ -3882,10 +4101,7 @@ const Symbol = struct {
                         gsi.ptr(elf).status.any_static_target_relocs = false;
                         gsi.ptr(elf).status.any_static_relative_target_relocs = true;
                     },
-                    // TODO: this function needs to support a symbol becoming dynamic which wasn't
-                    // previously dynamic (and when it does, the function should be renamed to
-                    // `updateTargetOutputRelocs`). But for now, this isn't supported.
-                    .dynamic => unreachable,
+                    .dynamic => unreachable, // see `addDynamicTargetRelocs`
                 }
                 var ri = sym_id.index(elf).ptr(elf).first_target_reloc;
                 while (ri != .none) {
@@ -3925,13 +4141,43 @@ const Symbol = struct {
                         .yes_textrel => elf.textrel_count += 1,
                         .yes => {},
                     }
-                    // There is capacity for a relocation because we just deleted one earlier.
+                    // `updateGlobalDynamic` has ensured that there is capacity for the relocation.
                     reloc.rela_index = elf.shndx.rela_dyn.relaAddOneAssumeCapacity(elf, .{
                         .type = .relative(elf),
                         .offset = elf.getNodeVAddr(node) + reloc.offset,
                         .raw_sym_index = 0,
                         .addend = 0,
                     }).toOptional();
+                }
+            }
+
+            /// The opposite of `deleteDynamicTargetRelocs`: the symbol had a value which is known at link
+            /// time, and does not any more. That happens if the ZCU stops exporting it.
+            ///
+            /// Asserts that `gsi` is dynamic, and that `.rela.dyn` has capacity.
+            fn addDynamicTargetRelocs(gsi: Symbol.Global.Index, elf: *Elf) void {
+                const sym_id: Symbol.Id = .global(gsi);
+                assert(elf.classifySymbolValue(sym_id) == .dynamic);
+                if (!gsi.ptr(elf).status.any_static_target_relocs and
+                    !gsi.ptr(elf).status.any_static_relative_target_relocs)
+                {
+                    return;
+                }
+                gsi.ptr(elf).status.any_static_target_relocs = false;
+                gsi.ptr(elf).status.any_static_relative_target_relocs = false;
+
+                var ri = sym_id.index(elf).ptr(elf).first_target_reloc;
+                while (ri != .none) : (ri = ri.get(elf).next) {
+                    const reloc = ri.get(elf);
+                    assert(reloc.target == sym_id);
+                    reloc.deleteOutputRel(elf);
+                    reloc.rela_index = elf.addDsoRelocAssumeCapacity(
+                        reloc.node.unwrap().?,
+                        reloc.offset,
+                        sym_id,
+                        reloc.addend,
+                        reloc.type,
+                    );
                 }
             }
 
@@ -4023,11 +4269,22 @@ const Symbol = struct {
             };
         }
 
+        /// A type-erased ID has this bit if it comes from a weak extern. See `SymbolReloc.is_weak_use`.
+        const weak_use_bit: u32 = 1 << 31;
+
         fn toTypeErased(s: Symbol.Id) link.File.SymbolId {
-            return @bitCast(s);
+            const int: u32 = @bitCast(s);
+            assert(int & weak_use_bit == 0);
+            return @fromBackingInt(int);
+        }
+        fn toTypeErasedWeakUse(s: Symbol.Id) link.File.SymbolId {
+            return @fromBackingInt(@backingInt(s.toTypeErased()) | weak_use_bit);
         }
         fn fromTypeErased(s: link.File.SymbolId) Symbol.Id {
-            return @bitCast(s);
+            return @bitCast(@backingInt(s) & ~weak_use_bit);
+        }
+        fn isWeakUse(s: link.File.SymbolId) bool {
+            return @backingInt(s) & weak_use_bit != 0;
         }
 
         fn index(s: Symbol.Id, elf: *Elf) Symbol.Index {
@@ -4097,7 +4354,10 @@ const Symbol = struct {
                     ri = reloc.next;
                 }
             }
+            sym_id.updateGotEntries(elf);
+        }
 
+        fn updateGotEntries(sym_id: Symbol.Id, elf: *Elf) void {
             if (elf.got.getIndex(.{ .symbol = sym_id })) |got_index| {
                 elf.updateGotEntry(got_index);
             }
@@ -4330,10 +4590,14 @@ pub const ExternSymbolOpts = struct {
 };
 pub fn externSymbol(elf: *Elf, opts: ExternSymbolOpts) link.Error!link.File.SymbolId {
     const diags = &elf.base.comp.link_diags;
-    return (elf.externSymbolInner(opts) catch |err| switch (err) {
+    const s = elf.externSymbolInner(opts) catch |err| switch (err) {
         else => |e| return e,
         error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
-    }).toTypeErased();
+    };
+    return switch (opts.linkage) {
+        .strong => s.toTypeErased(),
+        .weak => s.toTypeErasedWeakUse(),
+    };
 }
 fn externSymbolInner(elf: *Elf, opts: ExternSymbolOpts) Error!Symbol.Id {
     const gsi = elf.addGlobalSymbol(.{
@@ -4377,6 +4641,12 @@ pub fn addReloc(
     elf.ensureUnusedRelocCapacity(node, 1) catch |err| switch (err) {
         else => |e| return e,
         error.MappedFileIo => return diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
+    };
+    const first_symbol_ri = elf.symbol_relocs.items.len;
+    const first_got_ri = elf.got_relocs.items.len;
+    defer if (Symbol.Id.isWeakUse(target)) {
+        for (elf.symbol_relocs.items[first_symbol_ri..]) |*reloc| reloc.is_weak_use = true;
+        for (elf.got_relocs.items[first_got_ri..]) |*reloc| reloc.is_weak_use = true;
     };
     elf.addRelocAssumeCapacity(node, offset, .fromTypeErased(target), addend, @"type") catch |err| switch (err) {
         else => |e| return e,
@@ -4733,6 +5003,7 @@ fn create(
         // 0 and 1 are reserved for `VER_NDX_LOCAL` and `VER_NDX_GLOBAL`.
         .next_version_id = 2,
         .node_global_symbols = .empty,
+        .exported_globals = .empty,
         .dso_globals = .{
             .string_bytes = .empty,
             .symbols = .empty,
@@ -4817,6 +5088,7 @@ pub fn deinit(elf: *Elf) void {
     elf.verdef.deinit(gpa);
     elf.verneed.deinit(gpa);
     elf.node_global_symbols.deinit(gpa);
+    elf.exported_globals.deinit(gpa);
     elf.dso_globals.string_bytes.deinit(gpa);
     elf.dso_globals.symbols.deinit(gpa);
     elf.dso_globals.default_sym_vers.deinit(gpa);
@@ -6448,6 +6720,10 @@ pub fn resetNodeRelocs(elf: *Elf, ni: MappedFile.Node.Index) void {
         },
         .nav => |nmi| .{
             .first_symbol_reloc = &elf.navs.values()[@backingInt(nmi)].first_symbol_reloc,
+            .skip_symbol_relocs = if (elf.dwarf.getFuncIfExists(nmi.nav(elf))) |dwarf_fi|
+                dwarf_fi.get(&elf.dwarf).debug_info_ni
+            else
+                .none,
             .first_got_reloc = &elf.navs.values()[@backingInt(nmi)].first_got_reloc,
         },
         .uav => |umi| .{
@@ -7037,6 +7313,147 @@ fn mapInputSection(elf: *Elf, opts: struct {
     }
     return existing_shndx;
 }
+fn navSection(elf: *Elf, nav_resolved: InternPool.Nav.Resolved) Error!Section.Index {
+    const ip = &elf.base.comp.zcu.?.intern_pool;
+    if (nav_resolved.@"linksection".toSlice(ip)) |@"linksection"| {
+        if (elf.mapInputSection(.{
+            .name = @"linksection",
+            .flags = .{
+                .ALLOC = true,
+                .EXECINSTR = ip.isFunctionType(nav_resolved.type),
+                .WRITE = !nav_resolved.@"const",
+                .TLS = elf.base.comp.config.any_non_single_threaded and
+                    nav_resolved.@"threadlocal",
+            },
+            .entsize = 0,
+        })) |shndx| {
+            return shndx;
+        } else |err| switch (err) {
+            else => |e| return e,
+            error.StripSection,
+            error.TlsSectionUnavailable,
+            error.UnsupportedSectionFlags,
+            error.SectionTypeConflict,
+            error.SectionFlagsConflict,
+            => {}, // fall back to default behavior below
+
+        }
+    }
+    if (elf.base.comp.config.any_non_single_threaded and nav_resolved.@"threadlocal") {
+        return elf.shndx.tdata;
+    } else if (!nav_resolved.@"const") {
+        return .data;
+    } else if (ip.isFunctionType(nav_resolved.type)) {
+        return .text;
+    } else {
+        return .data_rel_ro; // TODO: it would be better to use `.rodata` if the NAV value doesn't have relocs
+    }
+}
+fn navAlignment(zcu: *Zcu, nav_index: InternPool.Nav.Index) Alignment {
+    const nav = zcu.intern_pool.getNav(nav_index);
+    return switch (Type.fromInterned(nav.resolved.?.type).zigTypeTag(zcu)) {
+        .@"fn" => a: {
+            const mod = zcu.navFileScope(nav_index).mod.?;
+            const target = &mod.resolved_target.result;
+            break :a .fromIp(switch (nav.resolved.?.@"align") {
+                else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
+                .none => switch (mod.optimize_mode) {
+                    .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
+                    .small => target_util.minFunctionAlignment(target),
+                }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+            });
+        },
+        else => switch (nav.resolved.?.@"align") {
+            .none => .fromIp(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
+            else => |a| .fromIp(a),
+        },
+    };
+}
+/// The properties of an existing NAV which decide its section and its alignment may have changed in
+/// this incremental update.
+fn updateNavPlacement(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index, nmi: Node.NavMapIndex) Error!void {
+    const gpa = zcu.gpa;
+    const nav_resolved = zcu.intern_pool.getNav(nav_index).resolved.?;
+    const symbol = nmi.symbol(elf).index();
+    const old_ni = symbol.ptr(elf).node.unwrap().?;
+    const shndx = try elf.navSection(nav_resolved);
+    const alignment = navAlignment(zcu, nav_index);
+    try shndx.ensureAligned(elf, alignment);
+    const old_shndx = elf.getNodeShndx(old_ni);
+    if (old_shndx == shndx) {
+        if (alignment.order(old_ni.alignment(&elf.mf)).compare(.gt)) {
+            try old_ni.realign(gpa, &elf.mf, alignment);
+        }
+        return;
+    }
+
+    try elf.nodes.ensureUnusedCapacity(gpa, 1);
+    try elf.node_global_symbols.ensureUnusedCapacity(gpa, 1);
+    elf.resetNodeRelocs(old_ni);
+    const new_ni = elf.addNodeAssumeCapacity(try shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
+        .alignment = alignment,
+    }), .{ .nav = nmi });
+    elf.moveSymbolToNode(symbol, new_ni, shndx, elf.navType(nav_resolved));
+    if (elf.node_global_symbols.fetchSwapRemove(old_ni)) |kv| {
+        elf.node_global_symbols.putAssumeCapacityNoClobber(new_ni, kv.value);
+        var opt_gsi: Symbol.Global.Index.Optional = .wrap(kv.value);
+        while (opt_gsi.unwrap()) |gsi| : (opt_gsi = gsi.ptr(elf).next_in_node) {
+            elf.moveSymbolToNode(gsi.ptr(elf).symtab_index, new_ni, shndx, elf.navType(nav_resolved));
+        }
+    }
+    if (old_shndx.flags(elf).TLS != shndx.flags(elf).TLS) {
+        try elf.updateTargetDsoRelocs(.local(nmi.symbol(elf)));
+        var opt_gsi: Symbol.Global.Index.Optional = if (elf.node_global_symbols.get(new_ni)) |gsi| .wrap(gsi) else .none;
+        while (opt_gsi.unwrap()) |gsi| : (opt_gsi = gsi.ptr(elf).next_in_node) {
+            try elf.updateTargetDsoRelocs(.global(gsi));
+            if (gsi.findAliaser(elf)) |alias_gsi| try elf.updateTargetDsoRelocs(.global(alias_gsi));
+        }
+    }
+    var old_node = old_ni.toOptional();
+    try elf.deleteNode(&old_node);
+}
+/// Creates or deletes the runtime relocations of everything which targets `sym_id`, because the symbol
+/// became a TLS symbol or stopped being one, so `classifySymbolValue` has another result. Whatever still
+/// uses the symbol will be updated, but code and data which is not referenced any more will not.
+fn updateTargetDsoRelocs(elf: *Elf, sym_id: Symbol.Id) Error!void {
+    if (elf.ehdrType() == .REL or elf.shndx.dynamic == .UNDEF) return;
+    const first_target_reloc = sym_id.index(elf).ptr(elf).first_target_reloc;
+    var len: usize = 4; // the GOT entries `symbol`, `tpoff`, `tlsgd0`, `tlsgd1`
+    var ri = first_target_reloc;
+    while (ri != .none) : (ri = ri.get(elf).next) len += 1;
+    try elf.shndx.rela_dyn.relaEnsureAdditionalCapacity(elf, len);
+
+    ri = first_target_reloc;
+    while (ri != .none) : (ri = ri.get(elf).next) {
+        const reloc = ri.get(elf);
+        reloc.deleteOutputRel(elf);
+        reloc.rela_index = elf.addDsoRelocAssumeCapacity(
+            reloc.node.unwrap().?,
+            reloc.offset,
+            sym_id,
+            reloc.addend,
+            reloc.type,
+        );
+    }
+    sym_id.updateGotEntries(elf);
+}
+fn moveSymbolToNode(
+    elf: *Elf,
+    symbol: Symbol.Index,
+    ni: MappedFile.Node.Index,
+    shndx: Section.Index,
+    @"type": std.elf.STT,
+) void {
+    symbol.ptr(elf).node = .wrap(ni);
+    switch (elf.symPtr(symbol)) {
+        inline else => |sym| {
+            var info = elf.targetLoad(&sym.info);
+            info.type = @"type";
+            elf.targetStore(&sym.info, info);
+            elf.targetStore(&sym.shndx, shndx.toSection().?);
+        },
+    }
+}
 fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node.NavMapIndex {
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -7048,58 +7465,8 @@ fn navMapIndex(elf: *Elf, zcu: *Zcu, nav_index: InternPool.Nav.Index) Error!Node
     const nav_gop = elf.navs.getOrPutAssumeCapacity(nav_index);
     const nmi: Node.NavMapIndex = @fromBackingInt(@intCast(nav_gop.index));
     if (!nav_gop.found_existing) {
-        const shndx: Section.Index = section: {
-            if (nav.resolved.?.@"linksection".toSlice(ip)) |@"linksection"| {
-                if (elf.mapInputSection(.{
-                    .name = @"linksection",
-                    .flags = .{
-                        .ALLOC = true,
-                        .EXECINSTR = ip.isFunctionType(nav.resolved.?.type),
-                        .WRITE = !nav.resolved.?.@"const",
-                        .TLS = elf.base.comp.config.any_non_single_threaded and
-                            nav.resolved.?.@"threadlocal",
-                    },
-                    .entsize = 0,
-                })) |shndx| {
-                    break :section shndx;
-                } else |err| switch (err) {
-                    else => |e| return e,
-                    error.StripSection,
-                    error.TlsSectionUnavailable,
-                    error.UnsupportedSectionFlags,
-                    error.SectionTypeConflict,
-                    error.SectionFlagsConflict,
-                    => {}, // fall back to default behavior below
-
-                }
-            }
-            if (elf.base.comp.config.any_non_single_threaded and nav.resolved.?.@"threadlocal") {
-                break :section elf.shndx.tdata;
-            } else if (!nav.resolved.?.@"const") {
-                break :section .data;
-            } else if (ip.isFunctionType(nav.resolved.?.type)) {
-                break :section .text;
-            } else {
-                break :section .data_rel_ro; // TODO: it would be better to use `.rodata` if the NAV value doesn't have relocs
-            }
-        };
-        const alignment: Alignment = switch (Type.fromInterned(nav.resolved.?.type).zigTypeTag(zcu)) {
-            .@"fn" => a: {
-                const mod = zcu.navFileScope(nav_index).mod.?;
-                const target = &mod.resolved_target.result;
-                break :a .fromIp(switch (nav.resolved.?.@"align") {
-                    else => |a| a.maxStrict(target_util.minFunctionAlignment(target)),
-                    .none => switch (mod.optimize_mode) {
-                        .debug, .safe, .fast => target_util.defaultFunctionAlignment(target),
-                        .small => target_util.minFunctionAlignment(target),
-                    }.maxStrict(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
-                });
-            },
-            else => switch (nav.resolved.?.@"align") {
-                .none => .fromIp(Type.fromInterned(nav.resolved.?.type).abiAlignment(zcu)),
-                else => |a| .fromIp(a),
-            },
-        };
+        const shndx = try elf.navSection(nav.resolved.?);
+        const alignment = navAlignment(zcu, nav_index);
         try shndx.ensureAligned(elf, alignment);
         const node = elf.addNodeAssumeCapacity(try shndx.get(elf).ni.addFloatingChild(gpa, &elf.mf, .{
             .alignment = alignment,
@@ -7159,11 +7526,23 @@ fn uavMapIndex(
                 .shndx = shndx,
             }),
             .first_symbol_reloc = .none,
+            .generation = zcu.generation,
         };
         elf.const_prog_node.increaseEstimatedTotalItems(1);
         elf.pending_uavs.appendAssumeCapacity(umi);
     } else {
         const node = uav_gop.value_ptr.lsi.index().ptr(elf).node.unwrap().?;
+        if (uav_gop.value_ptr.generation != zcu.generation) {
+            const generation = uav_gop.value_ptr.generation;
+            uav_gop.value_ptr.generation = zcu.generation;
+            if (zcu.layout_changes.affect(zcu.comp.io, &zcu.intern_pool, uav_val, generation)) {
+                // A type layout may have changed since. Everything which uses this UAV depends on the
+                // same layouts, so if one did change then we are certain to get here.
+                try node.moved(gpa, &elf.mf); // see assert at end of `genUav`
+                elf.const_prog_node.increaseEstimatedTotalItems(1);
+                elf.pending_uavs.appendAssumeCapacity(umi);
+            }
+        }
         const shndx = elf.getNodeShndx(node);
         try shndx.ensureAligned(elf, resolved_align);
         if (resolved_align.order(node.alignment(&elf.mf)).compare(.gt)) {
@@ -7708,6 +8087,7 @@ fn loadObject(
                                     ),
                                     else => |e| return e,
                                 });
+                                if (bind == .GLOBAL) si.unwrap().global.ptr(elf).status.used_by_input = true;
                                 continue;
                             },
                         };
@@ -8412,6 +8792,8 @@ fn prelinkInner(elf: *Elf) Error!void {
         defer debug_nw.deinit();
         (if (frame_format) |format|
             elf.dwarf.genDebugFrameCie(&debug_nw.interface, null, format)
+        else if (debug_shndx == elf.shndx.debug_info)
+            elf.dwarf.genDebugInfoUnitPadding(&debug_nw.interface)
         else
             elf.dwarf.genUnitPadding(&debug_nw.interface)) catch |err| switch (err) {
             error.WriteFailed => return debug_nw.err.?,
@@ -9383,10 +9765,6 @@ fn addSymbolRelocAssumeCapacityInner(
     const rela_index: Section.RelaIndex.Optional = r: {
         if (elf.shndx.dynamic == .UNDEF) break :r .none;
 
-        // If we emit a runtime relocation entry, its `offset` is a virtual address, so we need to
-        // determine the vaddr of `node`.
-        const node_vaddr = elf.getNodeVAddr(node);
-
         // If this is `true`, we will try to create a copy relocation for the target symbol if it is
         // not locally defined. If the relocation value is always computed from the target symbol's
         // value (even for an external target symbol), and if the target symbol might be of type
@@ -9428,83 +9806,7 @@ fn addSymbolRelocAssumeCapacityInner(
             },
         };
 
-        classify: switch (elf.classifySymbolValue(target)) {
-            .static => {
-                switch (target.unwrap()) {
-                    .local => {},
-                    .global => |gsi| gsi.ptr(elf).status.any_static_target_relocs = true,
-                }
-                break :r .none;
-            },
-            .static_relative => {
-                switch (target.unwrap()) {
-                    .local => {},
-                    .global => |gsi| gsi.ptr(elf).status.any_static_relative_target_relocs = true,
-                }
-                switch (@"type".target) {
-                    // Only relocations which resolve to absolute addresses require runtime
-                    // `R_*_RELATIVE` relocations.
-                    .special,
-                    .pltrel,
-                    .rel,
-                    .dtpoff,
-                    .tpoff,
-                    .size,
-                    => break :r .none,
-
-                    .abs, .pltabs => {},
-                }
-                if (!@"type".action.simple.dest.isAddr(elf)) break :r .none;
-                switch (elf.nodeWantsDsoRelocation(node)) {
-                    .no => break :r .none,
-                    .yes => {},
-                    .yes_textrel => elf.textrel_count += 1,
-                }
-                break :r elf.shndx.rela_dyn.relaAddOneAssumeCapacity(elf, .{
-                    .type = .relative(elf),
-                    .offset = node_vaddr + offset,
-                    .raw_sym_index = 0,
-                    .addend = 0,
-                }).toOptional();
-            },
-            .dynamic => {
-                target.unwrap().global.ptr(elf).status.any_dynamic_target_relocs = true;
-                const dynamic_reloc_type: MachineRelocType = switch (@"type".target) {
-                    // PLT relocations targeting dynamic symbols actually target that symbol's PLT
-                    // entry, so we should emit an `R_*_RELATIVE` relocation instead.
-                    .pltabs => continue :classify .static_relative,
-                    // ...although PC-relative PLT relocations don't even need that!
-                    .pltrel => break :r .none,
-                    // Weird sizes or computations are not supported as runtime relocations.
-                    .special => break :r .none,
-                    // Relative addresses are not supported as runtime relocations.
-                    .rel => break :r .none,
-
-                    // On the few targets supporting size relocations, they are valid at runtime.
-                    .size => switch (@"type".action.simple.dest) {
-                        .@"32" => MachineRelocType.size32(elf) orelse break :r .none,
-                        .@"64" => MachineRelocType.size64(elf) orelse break :r .none,
-                        else => break :r .none,
-                    },
-                    // Absolute addresses and TLS offsets can be lowered at runtime provided they
-                    // are address-sized.
-                    .dtpoff => if (@"type".action.simple.dest.isAddr(elf)) .dtpOff(elf) else break :r .none,
-                    .tpoff => if (@"type".action.simple.dest.isAddr(elf)) .tpOff(elf) else break :r .none,
-                    .abs => if (@"type".action.simple.dest.isAddr(elf)) .absAddr(elf) else break :r .none,
-                };
-                switch (elf.nodeWantsDsoRelocation(node)) {
-                    .no => break :r .none,
-                    .yes => {},
-                    .yes_textrel => elf.textrel_count += 1,
-                }
-                break :r elf.shndx.rela_dyn.relaAddOneAssumeCapacity(elf, .{
-                    .type = dynamic_reloc_type,
-                    .offset = node_vaddr + offset,
-                    .raw_sym_index = target.unwrap().global.dynsymIndex(elf).?,
-                    .addend = addend.normal,
-                }).toOptional();
-            },
-        }
+        break :r elf.addDsoRelocAssumeCapacity(node, offset, target, addend, @"type");
     };
 
     const ri: SymbolReloc.Index = @fromBackingInt(@intCast(elf.symbol_relocs.items.len));
@@ -9529,6 +9831,97 @@ fn addSymbolRelocAssumeCapacityInner(
 
     // Actually apply the new relocation!
     ri.get(elf).apply(elf);
+}
+/// Adds the runtime relocation which a relocation needs when creating a DSO, if any. Asserts that
+/// `.rela.dyn` has capacity for it.
+fn addDsoRelocAssumeCapacity(
+    elf: *Elf,
+    node: MappedFile.Node.Index,
+    offset: u64,
+    target: Symbol.Id,
+    addend: SymbolReloc.Addend,
+    @"type": SymbolReloc.Type,
+) Section.RelaIndex.Optional {
+    // The `offset` of a runtime relocation entry is a virtual address, so we need to determine the
+    // vaddr of `node`.
+    const node_vaddr = elf.getNodeVAddr(node);
+    classify: switch (elf.classifySymbolValue(target)) {
+        .static => {
+            switch (target.unwrap()) {
+                .local => {},
+                .global => |gsi| gsi.ptr(elf).status.any_static_target_relocs = true,
+            }
+            return .none;
+        },
+        .static_relative => {
+            switch (target.unwrap()) {
+                .local => {},
+                .global => |gsi| gsi.ptr(elf).status.any_static_relative_target_relocs = true,
+            }
+            switch (@"type".target) {
+                // Only relocations which resolve to absolute addresses require runtime
+                // `R_*_RELATIVE` relocations.
+                .special,
+                .pltrel,
+                .rel,
+                .dtpoff,
+                .tpoff,
+                .size,
+                => return .none,
+
+                .abs, .pltabs => {},
+            }
+            if (!@"type".action.simple.dest.isAddr(elf)) return .none;
+            switch (elf.nodeWantsDsoRelocation(node)) {
+                .no => return .none,
+                .yes => {},
+                .yes_textrel => elf.textrel_count += 1,
+            }
+            return elf.shndx.rela_dyn.relaAddOneAssumeCapacity(elf, .{
+                .type = .relative(elf),
+                .offset = node_vaddr + offset,
+                .raw_sym_index = 0,
+                .addend = 0,
+            }).toOptional();
+        },
+        .dynamic => {
+            target.unwrap().global.ptr(elf).status.any_dynamic_target_relocs = true;
+            const dynamic_reloc_type: MachineRelocType = switch (@"type".target) {
+                // PLT relocations targeting dynamic symbols actually target that symbol's PLT
+                // entry, so we should emit an `R_*_RELATIVE` relocation instead.
+                .pltabs => continue :classify .static_relative,
+                // ...although PC-relative PLT relocations don't even need that!
+                .pltrel => return .none,
+                // Weird sizes or computations are not supported as runtime relocations.
+                .special => return .none,
+                // Relative addresses are not supported as runtime relocations.
+                .rel => return .none,
+
+                // On the few targets supporting size relocations, they are valid at runtime.
+                .size => switch (@"type".action.simple.dest) {
+                    .@"32" => MachineRelocType.size32(elf) orelse return .none,
+                    .@"64" => MachineRelocType.size64(elf) orelse return .none,
+                    else => return .none,
+                },
+                // Absolute addresses and TLS offsets can be lowered at runtime provided they
+                // are address-sized.
+                .dtpoff => if (@"type".action.simple.dest.isAddr(elf)) .dtpOff(elf) else return .none,
+                .tpoff => if (@"type".action.simple.dest.isAddr(elf)) .tpOff(elf) else return .none,
+                .abs => if (@"type".action.simple.dest.isAddr(elf)) .absAddr(elf) else return .none,
+            };
+            switch (elf.nodeWantsDsoRelocation(node)) {
+                .no => return .none,
+                .yes => {},
+                .yes_textrel => elf.textrel_count += 1,
+            }
+            return elf.shndx.rela_dyn.relaAddOneAssumeCapacity(elf, .{
+                .type = dynamic_reloc_type,
+                .offset = node_vaddr + offset,
+                .raw_sym_index = target.unwrap().global.dynsymIndex(elf).?,
+                .addend = addend.normal,
+            }).toOptional();
+        },
+    }
 }
 fn addNodeRelocAssumeCapacity(
     elf: *Elf,
@@ -9777,8 +10170,8 @@ fn updateGotEntry(elf: *Elf, got_index: usize) void {
             } },
         },
         .tlsgd1 => |sym| switch (elf.classifySymbolValue(sym)) {
-            .static => .{ .unsigned = sym.value(elf) },
-            .static_relative => unreachable, // TLS variables should be in TLS sections, which do not return `.static_relative`
+            // `.static_relative` means that this is not a TLS variable any more, so the entry is unused.
+            .static, .static_relative => .{ .unsigned = sym.value(elf) },
             .dynamic => .{ .reloc = .{
                 .type = .dtpOff(elf),
                 .dynsym_index = sym.unwrap().global.dynsymIndex(elf).?,
@@ -9912,6 +10305,7 @@ fn updateNavInner(elf: *Elf, pt: Zcu.PerThread, nav_index: InternPool.Nav.Index)
         },
         else => if (Type.fromInterned(nav.resolved.?.type).hasRuntimeBits(zcu)) {
             const nmi = try elf.navMapIndex(zcu, nav_index);
+            try elf.updateNavPlacement(zcu, nav_index, nmi);
             const lsi = nmi.symbol(elf);
             const ni = lsi.index().ptr(elf).node.unwrap().?;
 
@@ -9999,6 +10393,7 @@ fn updateContainerTypeInner(
         // This type has changed on this incremental update, so update the lazy code/data.
         try elf.genLazy(pt, .{ .kind = lazy.key, .index = @intCast(lmi) });
     };
+    try elf.genPendingUavs(pt);
 }
 
 pub fn addConst(
@@ -10070,6 +10465,14 @@ fn updateConstInner(
                 else => {},
                 .@"extern" => return,
                 .func => |func| {
+                    // The debug info belongs to the NAV, which has another value now if the type of
+                    // the function has changed.
+                    const resolved = pt.zcu.intern_pool.getNav(func.owner_nav).resolved orelse return;
+                    if (resolved.value != val) return;
+                    // We may get here because a type in the signature has changed. If the function was
+                    // deleted, or not analyzed in this update yet, then it has no body, and what we
+                    // have for it remains right.
+                    if (func.zir_body_inst.resolve(&pt.zcu.intern_pool) == null) return;
                     const fi = try elf.dwarf.getFunc(func.owner_nav);
                     switch (fi.get(&elf.dwarf).state) {
                         .unresolved => {},
@@ -10132,6 +10535,7 @@ fn updateFuncInner(
     const nav = ip.getNav(func.owner_nav);
 
     const nmi = try elf.navMapIndex(zcu, func.owner_nav);
+    try elf.updateNavPlacement(zcu, func.owner_nav, nmi);
     log.debug("updateFunc({f}) = {d}", .{ nav.fqn.fmt(ip), nmi.symbol(elf) });
     const lsi = nmi.symbol(elf);
     const ni = lsi.index().ptr(elf).node.unwrap().?;
@@ -10228,7 +10632,7 @@ fn updateFuncInner(
             if (mod.strip) break :debug_output .{ .{ .eh_frame = wip_func }, dwarf_func };
 
             const debug = &debug_output_buf;
-            debug.init(pt);
+            debug.init(pt, dwarf_fi);
             dwarf_func.state = .resolved;
 
             const debug_info_ni = dwarf_func.debug_info_ni.unwrap().?;
@@ -10305,6 +10709,7 @@ fn updateFuncInner(
                     debug.wip_func.dwarf.genDebugRnglistsRange(
                         unit,
                         &dr_nw,
+                        debug.fi,
                         debug.wip_func.func_si,
                         func_length,
                     ) catch |err| switch (err) {
@@ -10339,8 +10744,12 @@ pub fn updateLineNumber(
     _: Zcu.PerThread,
     inst: InternPool.TrackedInst.Index,
     line: u32,
-) void {
-    elf.dwarf.updateLineNumber(&elf.mf, inst, line);
+) std.mem.Allocator.Error!void {
+    switch (elf.base.comp.config.debug_format) {
+        .strip => {},
+        .dwarf => try elf.dwarf.updateLineNumber(inst, line),
+        .code_view => unreachable,
+    }
 }
 
 pub fn lostTracking(
@@ -10382,8 +10791,7 @@ pub fn flush(
     tid: Zcu.PerThread.Id,
     prog_node: std.Progress.Node,
 ) link.Error!void {
-    _ = tid;
-    elf.flushInner(arena, prog_node) catch |err| switch (err) {
+    elf.flushInner(arena, tid, prog_node) catch |err| switch (err) {
         else => |e| return e,
         error.MappedFileIo => return elf.base.comp.link_diags.fail(
             "failed to write output file: {t}",
@@ -10391,9 +10799,89 @@ pub fn flush(
         ),
     };
 }
+/// Whether the program requires a definition of `gsi`. In an incremental update, what used it may have
+/// changed, or may not be part of the program any more.
+fn isUnknownGlobalUsed(elf: *Elf, gsi: Symbol.Global.Index) std.mem.Allocator.Error!bool {
+    const zcu = elf.base.comp.zcu orelse return true;
+    if (zcu.generation == 0 or gsi.ptr(elf).status.used_by_input) return true;
+
+    // Go from `gsi` to everything which refers to it, through constants, until something is reachable.
+    const gpa = elf.base.comp.gpa;
+    var symbols: std.array_hash_map.Auto(Symbol.Id, void) = .empty;
+    defer symbols.deinit(gpa);
+    try symbols.put(gpa, .global(gsi), {});
+    if (gsi.findAliaser(elf)) |alias_gsi| try symbols.put(gpa, .global(alias_gsi), {});
+    var i: usize = 0;
+    while (i < symbols.count()) : (i += 1) {
+        const target = symbols.keys()[i];
+        var ri = target.index(elf).ptr(elf).first_target_reloc;
+        while (ri != .none) : (ri = ri.get(elf).next) {
+            if (ri.get(elf).is_weak_use) continue;
+            if (try elf.isNodeUsed(zcu, ri.get(elf).node.unwrap().?, &symbols)) return true;
+        }
+        if (elf.ehdrType() == .REL) continue;
+        for (elf.got_relocs.items) |*reloc| {
+            const node = reloc.node.unwrap() orelse continue;
+            if (reloc.is_weak_use) continue;
+            switch (reloc.target) {
+                .symbol, .tpoff, .tlsgd0, .tlsgd1 => |sym| if (sym != target) continue,
+                .reserved, .tlsld0, .tlsld1 => continue,
+            }
+            if (try elf.isNodeUsed(zcu, node, &symbols)) return true;
+        }
+    }
+    return false;
+}
+/// Code which is not part of the program any more can still refer to an unknown global. With a weak bind,
+/// nobody who links or loads the output requires a definition because of that.
+fn setUnknownGlobalBind(elf: *Elf, gsi: Symbol.Global.Index, bind: std.elf.STB) void {
+    switch (switch (elf.ehdrType()) {
+        .REL => elf.symPtr(gsi.ptr(elf).symtab_index),
+        .EXEC, .DYN => elf.dynsymPtr(gsi.ownedDynsymIndex(elf) orelse return),
+    }) {
+        inline else => |sym| elf.targetStore(&sym.info, .{
+            .type = elf.targetLoad(&sym.info).type,
+            .bind = bind,
+        }),
+    }
+}
+/// If something must refer to `node` for it to be used, adds the symbol of `node` to `symbols`.
+fn isNodeUsed(
+    elf: *Elf,
+    zcu: *Zcu,
+    node: MappedFile.Node.Index,
+    symbols: *std.array_hash_map.Auto(Symbol.Id, void),
+) std.mem.Allocator.Error!bool {
+    const ip = &zcu.intern_pool;
+    switch (elf.getNode(node)) {
+        .nav => |nmi| {
+            const nav_index = nmi.nav(elf);
+            const resolved = ip.getNav(nav_index).resolved orelse return false;
+            if (resolved.value == .none) return false;
+            return switch (ip.indexToKey(resolved.value)) {
+                .@"extern" => false, // the node is from before
+                .func => zcu.isReachable(.wrap(.{ .func = ip.unwrapCoercedFunc(resolved.value) })),
+                else => zcu.isReachable(.wrap(.{ .nav_val = nav_index })),
+            };
+        },
+        inline .uav, .lazy_code, .lazy_const_data => |mi| {
+            try symbols.put(elf.base.comp.gpa, .local(mi.symbol(elf)), {});
+            return false;
+        },
+        // The debug info of an extern declaration refers to the symbol.
+        .global_debug_info => |gi| {
+            const nav_index = gi.nav(&elf.dwarf);
+            if (ip.getNav(nav_index).getExtern(ip) == null) return false;
+            return zcu.isReachable(.wrap(.{ .nav_val = nav_index }));
+        },
+        .debug_addr, .const_debug_info, .func_debug_info, .func_debug_line, .func_frame_fde => return false,
+        else => return true,
+    }
+}
 fn flushInner(
     elf: *Elf,
     arena: std.mem.Allocator,
+    tid: Zcu.PerThread.Id,
     prog_node: std.Progress.Node,
 ) Error!void {
     const comp = elf.base.comp;
@@ -10403,18 +10891,28 @@ fn flushInner(
     const flush_prog_node = prog_node.start("ELF Flush", 0);
     defer flush_prog_node.end();
 
-    try elf.flushFiles();
-
-    if (comp.config.output_mode == .Exe and elf.unknown_globals.count() > 0) {
-        for (elf.unknown_globals.keys()) |gsi| {
-            diags.addError("undefined global symbol '{s}'", .{gsi.rawName(elf).slice(elf)});
-        }
-        return error.AlreadyReported;
+    if (comp.zcu) |zcu| {
+        const active = zcu.activate(tid);
+        defer active.deactivate();
+        try elf.dwarf.const_pool.flushContainerTypes(active.pt, .{ .elf2 = elf });
     }
+    try elf.flushFiles();
+    elf.dwarf.line_refs.apply(&elf.dwarf, &elf.mf);
+
+    var any_undefined = false;
+    for (elf.unknown_globals.keys()) |gsi| {
+        const used = try elf.isUnknownGlobalUsed(gsi);
+        elf.setUnknownGlobalBind(gsi, if (used) .GLOBAL else .WEAK);
+        if (used and comp.config.output_mode == .Exe) {
+            any_undefined = true;
+            diags.addUpdateError("undefined global symbol '{s}'", .{gsi.rawName(elf).slice(elf)});
+        }
+    }
+    if (any_undefined) return error.AlreadyReported;
 
     if (elf.defined_alias_globals.count() > 0) {
         for (elf.defined_alias_globals.keys()) |gsi| {
-            diags.addError("multiple definitions of '{s}'", .{gsi.name(elf)});
+            diags.addUpdateError("multiple definitions of '{s}'", .{gsi.name(elf)});
         }
         return error.AlreadyReported;
     }
@@ -10436,18 +10934,18 @@ fn flushInner(
     defer elf.mf.nodes_lock.unlock();
 
     if (elf.overflowed_reloc_count > 0) {
-        diags.addError("failed to apply {d} relocations: overflow", .{elf.overflowed_reloc_count});
+        diags.addUpdateError("failed to apply {d} relocations: overflow", .{elf.overflowed_reloc_count});
     }
     if (elf.misaligned_reloc_count > 0) {
-        diags.addError("failed to apply {d} relocations: misaligned value", .{elf.misaligned_reloc_count});
+        diags.addUpdateError("failed to apply {d} relocations: misaligned value", .{elf.misaligned_reloc_count});
     }
 
     if (elf.archive) |*archive| {
-        if (archive.elf_member_too_big) diags.addError(
+        if (archive.elf_member_too_big) diags.addUpdateError(
             "file size of {Bi} exceeds maximum size of archive member",
             .{elf.ni.elf.location(&elf.mf).resolve(&elf.mf)[1]},
         );
-        if (archive.strtab_member_too_big) diags.addError(
+        if (archive.strtab_member_too_big) diags.addUpdateError(
             "archive file name string table exceeds maximum size",
             .{},
         );
@@ -10661,9 +11159,7 @@ fn startIdleProgress(
             const ip = &elf.base.comp.zcu.?.intern_pool;
             break :name ip.getNav(nmi.nav(elf)).fqn.toSlice(ip);
         },
-        .uav => |umi| std.mem.print(&name, "{f}", .{
-            Value.fromInterned(umi.uavValue(elf)).fmtValue(elf.base.comp.zcu.?),
-        }) catch &name,
+        .uav => |umi| elf.constProgressName(&name, "", umi.uavValue(elf)),
         .debug_shared => |ss| switch (ss) {
             .debug_abbrev => "debug info abbrevs",
             .debug_str => "debug info strings",
@@ -10692,9 +11188,7 @@ fn startIdleProgress(
         }) catch &name,
         .const_debug_info => |cpi| switch (cpi.val(&elf.dwarf.const_pool)) {
             .generic_poison_type => "anytype",
-            else => |val| std.mem.print(&name, "debug info for {f}", .{
-                Value.fromInterned(val).fmtValue(elf.base.comp.zcu.?),
-            }) catch &name,
+            else => |val| elf.constProgressName(&name, "debug info for ", val),
         },
         .global_debug_info => |gi| {
             const ip = &elf.base.comp.zcu.?.intern_pool;
@@ -10724,22 +11218,25 @@ fn startIdleProgress(
     }, 0);
 }
 
-fn genPending(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
+fn constProgressName(elf: *Elf, buf: []u8, prefix: []const u8, val: InternPool.Index) []const u8 {
     const zcu = elf.base.comp.zcu.?;
-    while (elf.pending_uavs.pop()) |umi| {
-        var prog_name_buf: [std.Progress.Node.max_name_len]u8 = undefined;
-        const prog_name = std.mem.print(&prog_name_buf, "{f}", .{
-            Value.fromInterned(umi.uavValue(elf)).fmtValue(zcu),
-        }) catch &prog_name_buf;
-        const prog_node = elf.const_prog_node.start(prog_name, 0);
-        defer prog_node.end();
-        try elf.genUav(pt, umi);
+    // Printing a value reads the layout of its type. In an incremental update, the analysis may be
+    // changing that layout on another thread right now.
+    if (zcu.generation > 0) return std.mem.print(buf, "{s}constant", .{prefix}) catch buf;
+    return std.mem.print(buf, "{s}{f}", .{ prefix, Value.fromInterned(val).fmtValue(zcu) }) catch buf;
+}
+
+fn genPending(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
+    // Lazy code can need more UAVs, such as the wide tag values in the `@tagName` of a wide enum.
+    while (true) {
+        try elf.genPendingUavs(pt);
+        var lazy_it = elf.lazy.iterator();
+        while (lazy_it.next()) |lazy| while (lazy.value.map.count() - lazy.value.pending_index > 0) {
+            try elf.genLazy(pt, .{ .kind = lazy.key, .index = lazy.value.pending_index });
+            lazy.value.pending_index += 1;
+        };
+        if (elf.pending_uavs.items.len == 0) break;
     }
-    var lazy_it = elf.lazy.iterator();
-    while (lazy_it.next()) |lazy| while (lazy.value.map.count() - lazy.value.pending_index > 0) {
-        try elf.genLazy(pt, .{ .kind = lazy.key, .index = lazy.value.pending_index });
-        lazy.value.pending_index += 1;
-    };
     const gpa = elf.base.comp.gpa;
     switch (elf.base.comp.config.debug_format) {
         .strip => {},
@@ -10758,7 +11255,16 @@ fn genPending(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
         .code_view => unreachable,
     }
     try elf.genPendingDebug(gpa);
-    assert(elf.pending_uavs.items.len == 0); // no UAVs added by lazy code/data or by debug info
+    assert(elf.pending_uavs.items.len == 0); // no UAVs added by debug info
+}
+fn genPendingUavs(elf: *Elf, pt: Zcu.PerThread) link.Error!void {
+    while (elf.pending_uavs.pop()) |umi| {
+        var prog_name_buf: [std.Progress.Node.max_name_len]u8 = undefined;
+        const prog_name = elf.constProgressName(&prog_name_buf, "", umi.uavValue(elf));
+        const prog_node = elf.const_prog_node.start(prog_name, 0);
+        defer prog_node.end();
+        try elf.genUav(pt, umi);
+    }
 }
 fn genPendingDebug(elf: *Elf, gpa: std.mem.Allocator) link.Error!void {
     while (elf.dwarf.debug_addr.map.count() - elf.dwarf.debug_addr.pending_index > 0) {
@@ -10969,9 +11475,30 @@ fn flushInputSection(elf: *Elf, isi: InputSection.Index) Error!void {
         path.fmtEscapeString(),
         fmtMemberString(ii.member(elf)),
     });
+    if (elf.getNodeShndx(isi.node(elf)) == elf.shndx.eh_frame) elf.fillEhFrame(isi.node(elf).slice(&elf.mf));
     // The input section should already be considered to have moved, because it is created as moved
     // and pending calls to `flushInputSection` always happen before pending calls to `flushMoved`.
     assert(isi.node(elf).hasMoved(&elf.mf));
+}
+
+/// An entry of length zero ends `.eh_frame`, so readers would miss everything after the zeroes at the
+/// end of an input section: its own end marker, or what its size lacks to a multiple of its alignment.
+/// Makes them part of the last entry, where they mean `std.dwarf.CFA.nop`.
+fn fillEhFrame(elf: *Elf, eh_frame: []u8) void {
+    const endian = elf.targetEndian();
+    var last: ?usize = null;
+    var end: usize = 0;
+    while (eh_frame.len - end >= 4) {
+        const len = std.mem.readInt(u32, eh_frame[end..][0..4], endian);
+        if (len == 0) break;
+        // This is the marker of a 64-bit length, or the section is invalid.
+        if (len > eh_frame.len - end - 4) return;
+        last = end;
+        end += 4 + len;
+    }
+    const last_offset = last orelse return;
+    if (!std.mem.allEqual(u8, eh_frame[end..], 0)) return;
+    std.mem.writeInt(u32, eh_frame[last_offset..][0..4], @intCast(eh_frame.len - last_offset - 4), endian);
 }
 
 fn flushElfOffset(elf: *Elf, ni: MappedFile.Node.Index) void {
@@ -11812,7 +12339,10 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                         }
                         const unit_padding_offset = fw.end;
                         const unit_padding = fw.unusedCapacitySlice();
-                        elf.dwarf.genUnitPadding(&fw) catch |err| switch (err) {
+                        (switch (node) {
+                            else => elf.dwarf.genDebugInfoUnitPadding(&fw),
+                            .unit_debug_line_header, .func_debug_line => elf.dwarf.genUnitPadding(&fw),
+                        }) catch |err| switch (err) {
                             error.WriteFailed => {
                                 fw.end = unit_padding_offset;
                                 elf.dwarf.updateUnitLength(fw.buffer, fw.buffer.len);
@@ -11840,6 +12370,10 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                                 return;
                             },
                         };
+                        switch (node) {
+                            else => elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable,
+                            .unit_debug_line_header, .func_debug_line => {},
+                        }
                         elf.dwarf.updateUnitLength(fw.buffer, unit_padding_offset);
                         elf.dwarf.updateUnitLength(unit_padding, unit_padding.len);
                         return;
@@ -11864,7 +12398,11 @@ fn flushPadding(elf: *Elf, ni: MappedFile.Node.Index) std.mem.Allocator.Error!vo
                     elf.dwarf.updateUnitLength(slice, size);
                     elf.dwarf.updateUnitLength(fw.buffer, fw.buffer.len);
                 },
-                .unit_padding => elf.dwarf.updateUnitLength(slice, slice.len),
+                .unit_padding => {
+                    elf.dwarf.updateUnitLength(slice, slice.len);
+                    if (elf.getNodeShndx(ni) == elf.shndx.debug_info)
+                        elf.dwarf.finishDebugInfoUnitPadding(&fw) catch unreachable;
+                },
                 .unit_frame_cie, .func_frame_fde => {
                     elf.dwarf.updateUnitLength(slice, slice.len);
                     @memset(fw.buffer, std.dwarf.CFA.nop);
@@ -12273,93 +12811,168 @@ fn flushMovedPltSection(elf: *Elf, which: enum { plt, plt_sec, got_plt }, old_ad
     }
 }
 
+/// `export_indices` are all exports, not only new ones.
 pub fn updateExports(
     elf: *Elf,
     pt: Zcu.PerThread,
     export_indices: []const Zcu.Export.Index,
 ) link.Error!void {
-    for (export_indices) |export_index| {
-        elf.updateExportInner(export_index) catch |err| switch (err) {
-            else => |e| return e,
-            error.MappedFileIo => return elf.base.comp.link_diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
-        };
-    }
-    try elf.genPending(pt);
+    elf.updateExportsInner(pt, export_indices) catch |err| switch (err) {
+        else => |e| return e,
+        error.MappedFileIo => return elf.base.comp.link_diags.fail("failed to write output file: {t}", .{elf.mf.io_err.?}),
+    };
 }
-fn updateExportInner(elf: *Elf, export_index: Zcu.Export.Index) Error!void {
-    const zcu = elf.base.comp.zcu.?;
-    const ip = &zcu.intern_pool;
-
-    const @"export" = export_index.ptr(zcu);
-
-    switch (@"export".exported) {
-        .nav => |nav| log.debug("updateExports({f})", .{ip.getNav(nav).fqn.fmt(ip)}),
-        .uav => |uav| log.debug("updateExports(@as({f}, {f}))", .{
-            Type.fromInterned(ip.typeOf(uav)).fmt(zcu),
-            Value.fromInterned(uav).fmtValue(zcu),
-        }),
-    }
-    const exported_lsi: Symbol.LocalIndex = switch (@"export".exported) {
+/// The local symbol of what is exported.
+fn exportedSymbol(elf: *Elf, zcu: *Zcu, exported: Zcu.Exported) Error!Symbol.LocalIndex {
+    return switch (exported) {
         .nav => |nav| (try elf.navMapIndex(zcu, nav)).symbol(elf),
         .uav => |uav| (try elf.uavMapIndex(uav, .none)).symbol(elf),
     };
+}
+fn updateExportsInner(elf: *Elf, pt: Zcu.PerThread, export_indices: []const Zcu.Export.Index) Error!void {
+    const zcu = pt.zcu;
+    const gpa = zcu.gpa;
+    const ip = &zcu.intern_pool;
+    const diags = &elf.base.comp.link_diags;
 
-    // Initialize the global symbol with the same values that the local one currently has. If the
-    // NAV/UAV is updated, then `updateNavInner` or `genUav` will update the global symbol sizes,
-    // and `flushMoved` will update their values.
-    const cur_value: u64, const cur_size: u64, const @"type": std.elf.STT, const shndx: Section.Index = switch (elf.symPtr(exported_lsi.index())) {
-        inline else => |exported_sym| .{
-            elf.targetLoad(&exported_sym.value),
-            elf.targetLoad(&exported_sym.size),
-            elf.targetLoad(&exported_sym.info).type,
-            .fromSection(elf.targetLoad(&exported_sym.shndx)),
-        },
-    };
-
-    const name = @"export".opts.name.toSlice(ip);
-    _ = elf.addGlobalSymbol(.{
-        .node = exported_lsi.index().ptr(elf).node,
-        .name = name,
-        .value = cur_value,
-        .size = cur_size,
-        .type = @"type",
-        .bind = switch (@"export".opts.linkage) {
+    var definitions: std.array_hash_map.Auto(InternPool.NullTerminatedString, ExportedGlobal.Definition) = .empty;
+    defer definitions.deinit(gpa);
+    for (export_indices) |export_index| {
+        const @"export" = export_index.ptr(zcu);
+        const bind: Symbol.Global.Bind = switch (@"export".opts.linkage) {
             .strong => .strong,
             .weak => .weak,
-        },
-        .visibility = switch (@"export".opts.visibility) {
+        };
+        const visibility: std.elf.STV = switch (@"export".opts.visibility) {
             .default => .DEFAULT,
             .hidden => .HIDDEN,
             .protected => .PROTECTED,
-        },
-        .shndx = shndx,
-    }) catch |err| switch (err) {
-        error.MultipleDefinitions => {
-            // HACK: because we currently don't/can't delete these exports, we would typically
-            // get these errors on every non-initial incremental update. Hack around that by
-            // only emitting this error if the symbol we're conflicting with comes from an input
-            // section (as opposed to the ZCU).
-            const parsed = parseVersionedSymbolName(name);
-            const conflicting_global = elf.globalByName(.{
-                .name = parsed.name,
-                .version = parsed.version,
-            }).?;
-            if (conflicting_global.ptr(elf).symtab_index.ptr(elf).node.unwrap()) |conflicting_node| {
-                if (elf.getNode(conflicting_node) == .input_section) {
-                    return elf.base.comp.link_diags.fail(
-                        "multiple definitions of '{s}'",
-                        .{name},
-                    );
+        };
+        const gop = try definitions.getOrPut(gpa, @"export".opts.name);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{
+                .name = @"export".opts.name,
+                .exported = @"export".exported,
+                .bind = bind,
+                .visibility = visibility,
+                .node = undefined, // populated below
+                .size = undefined, // populated below
+                .type = undefined, // populated below
+                .shndx = undefined, // populated below
+            };
+            continue;
+        }
+        gop.value_ptr.visibility = strictestVisibility(gop.value_ptr.visibility, visibility);
+        if (gop.value_ptr.bind == .weak and bind == .strong) {
+            gop.value_ptr.exported = @"export".exported;
+            gop.value_ptr.bind = .strong;
+        }
+    }
+
+    // Everything which is exported needs a symbol, and must be generated for the symbol to have a size.
+    for (definitions.values()) |*definition| _ = try elf.exportedSymbol(zcu, definition.exported);
+    try elf.genPending(pt);
+    for (definitions.values()) |*definition| {
+        const lsi = try elf.exportedSymbol(zcu, definition.exported);
+        definition.node = lsi.index().ptr(elf).node;
+        switch (elf.symPtr(lsi.index())) {
+            inline else => |sym| {
+                definition.size = elf.targetLoad(&sym.size);
+                definition.type = elf.targetLoad(&sym.info).type;
+                definition.shndx = .fromSection(elf.targetLoad(&sym.shndx));
+            },
+        }
+    }
+
+    // First remove everything which has changed, because the order of the changes must not matter.
+    var removed: std.array_hash_map.Auto(Symbol.Global.Index, GlobalState) = .empty;
+    defer removed.deinit(gpa);
+    var exported_index = elf.exported_globals.count();
+    while (exported_index > 0) {
+        exported_index -= 1;
+        const gsi = elf.exported_globals.keys()[exported_index];
+        const old = elf.exported_globals.values()[exported_index];
+        const opt_new = definitions.getPtr(old.definition.name);
+        if (opt_new) |new| if (std.meta.eql(new.*, old.definition)) {
+            assert(definitions.swapRemove(old.definition.name));
+            continue;
+        };
+        try removed.put(gpa, gsi, old.base);
+        try elf.removeGlobalExport(gsi, &old, if (opt_new) |new| new.visibility else .DEFAULT);
+        elf.exported_globals.swapRemoveAt(exported_index);
+    }
+
+    var any_failed = false;
+    try elf.exported_globals.ensureUnusedCapacity(gpa, definitions.count());
+    for (definitions.values()) |*definition| {
+        const name = definition.name.toSlice(ip);
+        const parsed = parseVersionedSymbolName(name);
+        const opt_gsi = elf.globalByName(.{ .name = parsed.name, .version = parsed.version });
+        const base: GlobalState = if (opt_gsi) |gsi|
+            removed.get(gsi) orelse if (elf.exported_globals.contains(gsi)) {
+                // Two exports of one version, only one of which is the default.
+                diags.addUpdateError("multiple definitions of '{s}'", .{name});
+                any_failed = true;
+                continue;
+            } else .get(elf, gsi)
+        else
+            .unused;
+
+        // Initialize the global symbol with the same value that the local one currently has. If the
+        // NAV/UAV moves, then `flushMoved` will update the value of the global.
+        const lsi = try elf.exportedSymbol(zcu, definition.exported);
+        const gsi = elf.addGlobalSymbol(.{
+            .node = definition.node,
+            .name = name,
+            .value = Symbol.Id.local(lsi).value(elf),
+            .size = definition.size,
+            .type = definition.type,
+            .bind = definition.bind,
+            .visibility = definition.visibility,
+            .shndx = definition.shndx,
+        }) catch |err| switch (err) {
+            error.MultipleDefinitions, error.MultipleDefaultVersions => |e| {
+                // Only the next update tries again.
+                const gsi = elf.globalByName(.{ .name = parsed.name, .version = parsed.version }).?;
+                try elf.removeGlobalExport(gsi, &.{
+                    .base = base,
+                    .definition = definition.*,
+                    .is_definition = gsi.ptr(elf).symtab_index.ptr(elf).node == definition.node,
+                }, .DEFAULT);
+                try removed.put(gpa, gsi, base);
+                switch (e) {
+                    error.MultipleDefinitions => {
+                        // Definitions of the linker itself have priority, without an error.
+                        const node = base.node.unwrap() orelse continue;
+                        if (elf.getNode(node) != .input_section) continue;
+                        diags.addUpdateError("multiple definitions of '{s}'", .{name});
+                    },
+                    error.MultipleDefaultVersions => diags.addUpdateError(
+                        "multiple default versions of '{s}'",
+                        .{parsed.name},
+                    ),
                 }
-            }
-        },
-        error.MultipleDefaultVersions => return elf.base.comp.link_diags.fail(
-            "multiple default versions of '{s}'",
-            .{parseVersionedSymbolName(name).name},
-        ),
-        error.UndefinedDefaultVersion => unreachable, // this is an export, so the symbol is defined
-        else => |e| return e,
-    };
+                any_failed = true;
+                continue;
+            },
+            error.UndefinedDefaultVersion => unreachable, // this is an export, so the symbol is defined
+            else => |e| return e,
+        };
+        elf.exported_globals.putAssumeCapacityNoClobber(gsi, .{
+            .base = base,
+            .definition = definition.*,
+            .is_definition = gsi.ptr(elf).symtab_index.ptr(elf).node == definition.node,
+        });
+    }
+
+    for (removed.keys()) |gsi| {
+        try elf.updateGlobalDynamic(gsi, true);
+        // This may have been, but not be any more, the default version of the symbol without a version.
+        if (gsi.version(elf) == null) continue;
+        const unversioned_gsi = elf.globalByName(.{ .name = gsi.name(elf), .version = null }) orelse continue;
+        try elf.updateGlobalDynamic(unversioned_gsi, true);
+    }
+    if (any_failed) return error.AlreadyReported;
 }
 
 fn dumpStderr(elf: *Elf) Io.File.Writer.Error!void {

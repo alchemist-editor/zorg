@@ -15,6 +15,10 @@ table: []const Inst.Index,
 /// Optional data which, when present, can be used to accelerate encoding speed.
 memoized_encodings: []const u0 = &.{},
 frame_locs: std.MultiArrayList(FrameLoc).Slice,
+/// Whether the prologue probes the stack during alignment or allocation.
+requires_stack_probe: bool = false,
+/// See `LoopHeads`. Empty if this function does not align its loops.
+loop_heads: []const Inst.Index = &.{},
 
 pub const Inst = struct {
     tag: Tag,
@@ -1963,6 +1967,7 @@ pub fn deinit(mir: *Mir, gpa: std.mem.Allocator) void {
     gpa.free(mir.locals);
     gpa.free(mir.table);
     gpa.free(mir.memoized_encodings);
+    gpa.free(mir.loop_heads);
     mir.frame_locs.deinit(gpa);
     mir.* = undefined;
 }
@@ -2012,6 +2017,7 @@ pub fn emit(
         .code_offset_mapping = .empty,
         .relocs = .empty,
         .table_relocs = .empty,
+        .loop_heads = mir.loop_heads,
     };
     defer em.deinit();
     em.emitMir() catch |err| switch (err) {
@@ -2056,6 +2062,7 @@ pub fn emitLazy(
         .code_offset_mapping = .empty,
         .relocs = .empty,
         .table_relocs = .empty,
+        .loop_heads = &.{},
     };
     defer em.deinit();
     em.emitMir() catch |err| switch (err) {

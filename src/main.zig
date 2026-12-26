@@ -545,6 +545,10 @@ const compile_usage =
     \\  -j<N>                     Limit concurrent jobs (default is to use all CPU cores)
     \\  -fincremental             Enable incremental compilation
     \\  -fno-incremental          Disable incremental compilation
+    \\  -fauto-inline             Inline tiny functions in debug builds too. The default for the
+    \\                            self-hosted x86_64 backend, except with -fincremental or
+    \\                            -fnew-linker. No effect with LLVM
+    \\  -fno-auto-inline          Never inline calls automatically. No effect with LLVM
     \\  -femit-bin[=path]         (default) Output machine code
     \\  -fno-emit-bin             Do not output machine code
     \\  -femit-asm[=path]         Output .s (assembly code)
@@ -808,8 +812,13 @@ const compile_usage =
     \\  --debug-rt[=mode]            Build compiler runtime libraries with [mode] optimization
     \\                               (debug if [=mode] is omitted)
     \\  --debug-incremental          Enable incremental compilation debug features
-    \\  --debug-auto-inline=[t]      Inline calls of callees costing up to [t], 'all' eligible
-    \\                               callees, or 'off', in every optimization mode
+    \\  --debug-check-incremental    Compare what an incremental update keeps with new results,
+    \\                               and crash if they differ
+    \\  --debug-auto-inline=[t]      Inline calls of callees costing up to [t], 'tiny[:t]' for only
+    \\                               those without loops and calls, 'all' eligible callees, or
+    \\                               'off', in every optimization mode
+    \\  --debug-slots=[mode]         Use registers instead of stack slots with the same value in the
+    \\                               x86_64 backend: on, off, or verify to check each function
     \\  --debug-inline-stats         Print what the automatic inliner did with each function
     \\
 ;
@@ -938,8 +947,10 @@ fn buildOutputType(
     var listen: Listen = .none;
     var debug_compile_errors = false;
     var debug_incremental = false;
-    var debug_auto_inline: ?Air.Inline.Override = null;
+    var check_incremental = false;
+    var auto_inline: ?Air.Inline.Override = null;
     var debug_inline_stats = false;
+    var debug_slots: @FieldType(Compilation.CreateOptions, "debug_slots") = .on;
     var verbose_link = (native_os != .wasi or builtin.link_libc) and
         EnvVar.ZIG_VERBOSE_LINK.isSet(environ_map);
     var verbose_cc = (native_os != .wasi or builtin.link_libc) and
@@ -1491,12 +1502,21 @@ fn buildOutputType(
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-incremental has no effect.", .{});
                         }
+                    } else if (mem.eql(u8, arg, "--debug-check-incremental")) {
+                        check_incremental = true;
                     } else if (mem.cutPrefix(u8, arg, "--debug-auto-inline=")) |rest| {
                         if (build_options.enable_debug_extensions) {
-                            debug_auto_inline = Air.Inline.Override.parse(rest) orelse
-                                fatal("expected a threshold, 'all' or 'off' after --debug-auto-inline=, found '{s}'", .{rest});
+                            auto_inline = Air.Inline.Override.parse(rest) orelse
+                                fatal("expected a threshold, 'tiny[:threshold]', 'all' or 'off' after --debug-auto-inline=, found '{s}'", .{rest});
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-auto-inline has no effect.", .{});
+                        }
+                    } else if (mem.cutPrefix(u8, arg, "--debug-slots=")) |rest| {
+                        if (build_options.enable_debug_extensions) {
+                            debug_slots = std.meta.stringToEnum(@TypeOf(debug_slots), rest) orelse
+                                fatal("expected 'on', 'off' or 'verify' after --debug-slots=, found '{s}'", .{rest});
+                        } else {
+                            warn("Zig was compiled without debug extensions. --debug-slots has no effect.", .{});
                         }
                     } else if (mem.eql(u8, arg, "--debug-inline-stats")) {
                         if (build_options.enable_debug_extensions) {
@@ -1504,6 +1524,10 @@ fn buildOutputType(
                         } else {
                             warn("Zig was compiled without debug extensions. --debug-inline-stats has no effect.", .{});
                         }
+                    } else if (mem.eql(u8, arg, "-fauto-inline")) {
+                        auto_inline = .every_mode;
+                    } else if (mem.eql(u8, arg, "-fno-auto-inline")) {
+                        auto_inline = .off;
                     } else if (mem.eql(u8, arg, "-fincremental")) {
                         dev.check(.incremental);
                         create_module.opts.incremental = true;
@@ -3765,8 +3789,10 @@ fn buildOutputType(
         .subsystem = subsystem,
         .debug_compile_errors = debug_compile_errors,
         .debug_incremental = debug_incremental,
-        .debug_auto_inline = debug_auto_inline,
+        .check_incremental = check_incremental,
+        .auto_inline = auto_inline,
         .debug_inline_stats = debug_inline_stats,
+        .debug_slots = debug_slots,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,
         .entitlements = if (entitlements) |p| .initCwd(p) else null,

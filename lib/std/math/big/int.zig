@@ -105,6 +105,7 @@ pub fn calcPowLimbsBufferLen(a_bit_count: usize, y: usize) usize {
 }
 
 pub fn calcSqrtLimbsBufferLen(a_bit_count: usize) usize {
+    if (a_bit_count == 0) return 0;
     const a_limb_count = (a_bit_count - 1) / limb_bits + 1;
     const shift = (a_bit_count + 1) / 2;
     const u_s_rem_limb_count = 1 + ((shift / limb_bits) + 1);
@@ -624,42 +625,10 @@ pub const Mutable = struct {
     /// Asserts the result fits in `r`. An upper bound on the number of limbs needed by
     /// r is `calcTwosCompLimbCount(bit_count)`.
     pub fn addWrap(r: *Mutable, a: Const, b: Const, signedness: Signedness, bit_count: usize) bool {
-        const req_limbs = calcTwosCompLimbCount(bit_count);
-
-        // Slice of the upper bits if they exist, these will be ignored and allows us to use addCarry to determine
-        // if an overflow occurred.
-        const x: Const = .{
-            .positive = a.positive,
-            .limbs = a.limbs[0..@min(req_limbs, a.limbs.len)],
-        };
-
-        const y: Const = .{
-            .positive = b.positive,
-            .limbs = b.limbs[0..@min(req_limbs, b.limbs.len)],
-        };
-
-        var carry_truncated = false;
-        if (r.addCarry(x, y)) {
-            // There are two possibilities here:
-            // - We overflowed req_limbs. In this case, the carry is ignored, as it would be removed by
-            //   truncate anyway.
-            // - a and b had less elements than req_limbs, and those were overflowed. This case needs to be handled.
-            //   Note: after this we still might need to wrap.
-            const msl = @max(a.limbs.len, b.limbs.len);
-            if (msl < req_limbs) {
-                r.len = msl + 1;
-                r.limbs[msl] = 1;
-            } else {
-                carry_truncated = true;
-            }
-        }
-
-        if (!r.toConst().fitsInTwosComp(signedness, bit_count)) {
-            r.truncate(r.toConst(), signedness, bit_count);
-            return true;
-        }
-
-        return carry_truncated;
+        const discarded = r.addMagnitudeBounded(a, b, calcTwosCompLimbCount(bit_count));
+        const overflow = discarded or !r.toConst().fitsInTwosComp(signedness, bit_count);
+        if (overflow) r.truncate(r.toConst(), signedness, bit_count);
+        return overflow;
     }
 
     /// r = a + b with 2s-complement saturating semantics.
@@ -668,38 +637,49 @@ pub const Mutable = struct {
     /// Assets the result fits in `r`. Upper bound on the number of limbs needed by
     /// r is `calcTwosCompLimbCount(bit_count)`.
     pub fn addSat(r: *Mutable, a: Const, b: Const, signedness: Signedness, bit_count: usize) void {
-        const req_limbs = calcTwosCompLimbCount(bit_count);
+        if (r.addMagnitudeBounded(a, b, calcTwosCompLimbCount(bit_count))) {
+            r.setTwosCompIntLimit(if (r.positive) .max else .min, signedness, bit_count);
+        } else {
+            r.saturate(r.toConst(), signedness, bit_count);
+        }
+    }
 
-        // Slice of the upper bits if they exist, these will be ignored and allows us to use addCarry to determine
-        // if an overflow occurred.
-        const x: Const = .{
-            .positive = a.positive,
-            .limbs = a.limbs[0..@min(req_limbs, a.limbs.len)],
-        };
-
-        const y: Const = .{
-            .positive = b.positive,
-            .limbs = b.limbs[0..@min(req_limbs, b.limbs.len)],
-        };
-
-        if (r.addCarry(x, y)) {
-            // There are two possibilities here:
-            // - We overflowed req_limbs, in which case we need to saturate.
-            // - a and b had less elements than req_limbs, and those were overflowed.
-            //   Note: In this case, might _also_ need to saturate.
-            const msl = @max(a.limbs.len, b.limbs.len);
-            if (msl < req_limbs) {
-                r.len = msl + 1;
-                r.limbs[msl] = 1;
-                // Note: Saturation may still be required if msl == req_limbs - 1
+    /// Compute a + b modulo the magnitude capacity, retaining the true result
+    /// sign and reporting whether any nonzero magnitude bits were discarded.
+    /// Inputs may alias.
+    fn addMagnitudeBounded(r: *Mutable, a: Const, b: Const, req_limbs: usize) bool {
+        const subtract = a.positive != b.positive;
+        const swap_inputs = subtract and a.orderAbs(b) == .lt;
+        const x = if (swap_inputs) b else a;
+        const y = if (swap_inputs) a else b;
+        const count = @max(x.limbs.len, y.limbs.len);
+        var carry: u1 = 0;
+        var discarded = false;
+        for (0..count) |i| {
+            const xi = if (i < x.limbs.len) x.limbs[i] else 0;
+            const yi = if (i < y.limbs.len) y.limbs[i] else 0;
+            const first = if (subtract) @subWithOverflow(xi, yi) else @addWithOverflow(xi, yi);
+            const second = if (subtract) @subWithOverflow(first[0], carry) else @addWithOverflow(first[0], carry);
+            carry = first[1] | second[1];
+            if (i < req_limbs) {
+                r.limbs[i] = second[0];
             } else {
-                // Overflowed req_limbs, definitely saturate.
-                return r.setTwosCompIntLimit(if (r.positive) .max else .min, signedness, bit_count);
+                discarded = discarded or second[0] != 0;
             }
         }
-
-        // Saturate if the result didn't fit.
-        r.saturate(r.toConst(), signedness, bit_count);
+        var length = @min(count, req_limbs);
+        if (carry != 0) {
+            assert(!subtract);
+            if (count < req_limbs) {
+                r.limbs[count] = 1;
+                length += 1;
+            } else {
+                discarded = true;
+            }
+        }
+        r.normalize(length);
+        r.positive = x.positive or (!discarded and r.eqlZero());
+        return discarded;
     }
 
     /// Base implementation for subtraction. Subtracts `@max(a.limbs.len, b.limbs.len)` elements from a and b,
@@ -863,20 +843,20 @@ pub const Mutable = struct {
         var buf_index: usize = 0;
         const req_limbs = calcTwosCompLimbCount(bit_count);
 
-        const a_copy = if (rma.limbs.ptr == a.limbs.ptr) blk: {
+        const a_copy: Const = if (rma.limbs.ptr == a.limbs.ptr) blk: {
             const start = buf_index;
             const a_len = @min(req_limbs, a.limbs.len);
             @memcpy(limbs_buffer[buf_index..][0..a_len], a.limbs[0..a_len]);
             buf_index += a_len;
-            break :blk a.toMutable(limbs_buffer[start..buf_index]).toConst();
+            break :blk .{ .limbs = limbs_buffer[start..buf_index], .positive = a.positive };
         } else a;
 
-        const b_copy = if (rma.limbs.ptr == b.limbs.ptr) blk: {
+        const b_copy: Const = if (rma.limbs.ptr == b.limbs.ptr) blk: {
             const start = buf_index;
             const b_len = @min(req_limbs, b.limbs.len);
             @memcpy(limbs_buffer[buf_index..][0..b_len], b.limbs[0..b_len]);
             buf_index += b_len;
-            break :blk a.toMutable(limbs_buffer[start..buf_index]).toConst();
+            break :blk .{ .limbs = limbs_buffer[start..buf_index], .positive = b.positive };
         } else b;
 
         return rma.mulWrapNoAlias(a_copy, b_copy, signedness, bit_count, allocator);
@@ -1386,7 +1366,7 @@ pub const Mutable = struct {
     /// r and a may alias.
     ///
     /// Asserts there is enough memory to fit the result. The upper bound Limb count is
-    /// `a.limbs.len - (shift / (@bitSizeOf(Limb)))`.
+    /// `@max(a.limbs.len -| (shift / limb_bits), 1) + @intFromBool(!a.positive)`.
     pub fn shiftRight(r: *Mutable, a: Const, shift: usize) void {
         const full_limbs_shifted_out = shift / limb_bits;
         const remaining_bits_shifted_out = shift % limb_bits;
@@ -1428,7 +1408,7 @@ pub const Mutable = struct {
     /// Assets that r has enough limbs to store the result. The upper bound Limb count is
     /// r is `calcTwosCompLimbCount(bit_count)`.
     pub fn bitNotWrap(r: *Mutable, a: Const, signedness: Signedness, bit_count: usize) void {
-        r.copy(a.negate());
+        r.truncate(a.negate(), signedness, bit_count);
         const negative_one: Const = .{ .limbs = &.{1}, .positive = false };
         _ = r.addWrap(r.toConst(), negative_one, signedness, bit_count);
     }
@@ -1594,6 +1574,8 @@ pub const Mutable = struct {
         a: Const,
         limbs_buffer: []Limb,
     ) void {
+        if (a.eqlZero()) return r.set(0);
+
         // Brent and Zimmermann, Modern Computer Arithmetic, Algorithm 1.13 SqrtInt
         // https://members.loria.fr/PZimmermann/mca/pub226.html
         var buf_index: usize = 0;
@@ -2024,8 +2006,10 @@ pub const Mutable = struct {
     /// Asserts `r` has enough storage to store the result.
     /// The upper bound is `calcTwosCompLimbCount(a.len)`.
     pub fn saturate(r: *Mutable, a: Const, signedness: Signedness, bit_count: usize) void {
-        if (!a.fitsInTwosComp(signedness, bit_count)) {
-            r.setTwosCompIntLimit(if (r.positive) .max else .min, signedness, bit_count);
+        if (a.fitsInTwosComp(signedness, bit_count)) {
+            r.copy(a);
+        } else {
+            r.setTwosCompIntLimit(if (a.positive) .max else .min, signedness, bit_count);
         }
     }
 
@@ -2428,6 +2412,16 @@ pub const Const = struct {
             }),
             .exponent = std.math.lossyCast(Repr.Normalized.Exponent, exponent),
         };
+        if (exponent > comptime Repr.BiasedExponent.max_normal.unbias()) {
+            const to_infinity = switch (round) {
+                .nearest_even, .away => true,
+                .trunc => false,
+                .floor => !self.positive,
+                .ceil => self.positive,
+            };
+            const magnitude = if (to_infinity) std.math.inf(Float) else std.math.floatMax(Float);
+            return .{ if (self.positive) magnitude else -magnitude, .inexact };
+        }
         return .{ normalized_res.reconstruct(if (self.positive) .positive else .negative), exactness };
     }
 
@@ -3447,7 +3441,8 @@ pub const Managed = struct {
         }
 
         const aliased = limbsAliasDistinct(r, a);
-        const needed = a.len() - (shift / limb_bits);
+        const rounding_limb = @intFromBool(!a.isPositive() and shift != 0 and shift % limb_bits == 0);
+        const needed = a.len() - (shift / limb_bits) + rounding_limb;
         try r.ensureAliasAwareCapacity(needed, aliased);
         var m = r.toMutable();
         m.shiftRight(a.toConst(), shift);

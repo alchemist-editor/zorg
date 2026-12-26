@@ -38,6 +38,7 @@ const Cache = std.Build.Cache;
 const c_codegen = @import("codegen/c.zig");
 const libtsan = @import("libs/libtsan.zig");
 const Zir = std.zig.Zir;
+const SlotsMode = @import("codegen/x86_64/Slots.zig").Mode;
 const Air = @import("Air.zig");
 const Builtin = @import("Builtin.zig");
 const LlvmObject = @import("codegen/llvm.zig").Object;
@@ -176,10 +177,14 @@ debug_compiler_runtime_libs: ?std.lang.Optimize,
 debug_compile_errors: bool,
 /// Do not check this field directly. Instead, use the `debugIncremental` wrapper function.
 debug_incremental: bool,
-/// `--debug-auto-inline`. Always `null` without debug extensions.
-debug_auto_inline: ?Air.Inline.Override,
+/// Whether to compare results which an incremental update keeps with new ones. Slow.
+check_incremental: bool,
+/// `-fauto-inline`, `-fno-auto-inline` or `--debug-auto-inline`.
+auto_inline: ?Air.Inline.Override,
 /// `--debug-inline-stats`. Always `false` without debug extensions.
 debug_inline_stats: bool,
+/// `--debug-slots`
+debug_slots: SlotsMode,
 alloc_failure_occurred: bool = false,
 last_update_was_cache_hit: bool = false,
 
@@ -1566,8 +1571,10 @@ pub const CreateOptions = struct {
     debug_compiler_runtime_libs: ?std.lang.Optimize = null,
     debug_compile_errors: bool = false,
     debug_incremental: bool = false,
-    debug_auto_inline: ?Air.Inline.Override = null,
+    check_incremental: bool = false,
+    auto_inline: ?Air.Inline.Override = null,
     debug_inline_stats: bool = false,
+    debug_slots: SlotsMode = .on,
     /// Normally when you create a `Compilation`, Zig will automatically build
     /// and link in required dependencies, such as compiler-rt and libc. When
     /// building such dependencies themselves, this flag must be set to avoid
@@ -2148,7 +2155,9 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .debug_compiler_runtime_libs = options.debug_compiler_runtime_libs,
             .debug_compile_errors = options.debug_compile_errors,
             .debug_incremental = options.debug_incremental,
-            .debug_auto_inline = options.debug_auto_inline,
+            .check_incremental = options.check_incremental,
+            .auto_inline = options.auto_inline,
+            .debug_slots = options.debug_slots,
             .debug_inline_stats = options.debug_inline_stats,
             .root_name = root_name,
             .sysroot = sysroot,
@@ -2307,7 +2316,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(options.skip_linker_dependencies);
                 hash.add(options.emit_h != .no);
                 hash.add(error_limit);
-                hashDebugAutoInline(&hash, options.debug_auto_inline);
+                hash.add(Air.Inline.Override.cacheKey(options.auto_inline));
+                hash.add(options.debug_slots);
 
                 // Here we put the root source file path name, but *not* with addFile.
                 // We want the hash to be the same regardless of the contents of the
@@ -2790,6 +2800,7 @@ pub fn update(comp: *Compilation, main_progress_node: std.Progress.Node) UpdateE
     const arena = arena_allocator.allocator();
 
     comp.clearMiscFailures();
+    comp.link_diags.clearUpdateErrors();
     comp.last_update_was_cache_hit = false;
     if (comp.time_report) |*tr| {
         tr.deinit(gpa); // this is information about an old update
@@ -3378,21 +3389,6 @@ fn renameTmpIntoCache(
 /// anything from the link cache manifest.
 pub const link_hash_implementation_version = 14;
 
-/// The inliner setting changes the generated code, so it is part of the cache hash.
-fn hashDebugAutoInline(hash: *Cache.HashHelper, debug_auto_inline: ?Air.Inline.Override) void {
-    hash.add(debug_auto_inline != null);
-    switch (debug_auto_inline orelse return) {
-        .off => hash.add(false),
-        .on => |mode| {
-            hash.add(true);
-            switch (mode) {
-                .threshold => |threshold| hash.add(threshold),
-                .all => hash.add(@as(u32, std.math.maxInt(u32))),
-            }
-        },
-    }
-}
-
 fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifest) !void {
     comptime assert(link_hash_implementation_version == 14);
 
@@ -3408,7 +3404,8 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         man.hash.add(comp.skip_linker_dependencies);
         //man.hash.add(zcu.emit_h != .no);
         man.hash.add(zcu.error_limit);
-        hashDebugAutoInline(&man.hash, comp.debug_auto_inline);
+        man.hash.add(Air.Inline.Override.cacheKey(comp.auto_inline));
+        man.hash.add(comp.debug_slots);
     } else {
         cache_helpers.addModule(&man.hash, comp.root_mod);
     }
@@ -4039,8 +4036,7 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
         var added_any_analysis_error = false;
         for (sorted_failed_analysis.items(.key), sorted_failed_analysis.items(.value)) |anal_unit, error_msg| {
             if (comp.config.incremental) {
-                const refs = try zcu.resolveReferences();
-                if (!refs.contains(anal_unit)) continue;
+                if (!try zcu.isReachable(anal_unit)) continue;
             }
 
             std.log.scoped(.zcu).debug("analysis error '{s}' reported from unit '{f}'", .{
@@ -4111,12 +4107,10 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
         // Otherwise, we just show the compile log output, with no error.
         const include_compile_log_sources = bundle.root_list.items.len == 0;
 
-        const refs = try zcu.resolveReferences();
-
         var messages: std.ArrayList(Zcu.ErrorMsg) = .empty;
         defer messages.deinit(gpa);
         for (zcu.compile_logs.keys(), zcu.compile_logs.values()) |logging_unit, compile_log| {
-            if (!refs.contains(logging_unit)) continue;
+            if (!try zcu.isReachable(logging_unit)) continue;
             try messages.append(gpa, .{
                 .src_loc = compile_log.src(),
                 .msg = "", // populated later, but must be valid for `sort` call below
@@ -4166,8 +4160,9 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
     // very common way for incremental compilation bugs to manifest, so let's always check it.
     if (comp.zcu) |zcu| if (comp.config.incremental and bundle.root_list.items.len == 0) {
         for (zcu.transitive_failed_analysis.keys()) |failed_unit| {
+            if (!try zcu.isReachable(failed_unit)) continue;
             const refs = try zcu.resolveReferences();
-            var ref = refs.get(failed_unit) orelse continue;
+            var ref = refs.get(failed_unit).?;
             // This AU is referenced and has a transitive compile error, meaning it referenced something with a compile error.
             // However, we haven't reported any such error.
             // This is a compiler bug.
@@ -4435,6 +4430,12 @@ fn performAllTheWork(
     var misc_group: Io.Group = .init;
     defer misc_group.cancel(io);
 
+    // Regardless of errors, `comp.zcu` needs to update its generation number. This happens only once
+    // the link queue is done, because the linker also compares generations.
+    defer if (comp.zcu) |zcu| {
+        zcu.generation += 1;
+    };
+
     try comp.link_queue.start(comp, update_arena);
     defer comp.link_queue.cancel(io);
 
@@ -4453,8 +4454,6 @@ fn performAllTheWork(
 
     defer if (comp.zcu) |zcu| zcu.codegen_task_pool.cancel(zcu);
     if (comp.zcu) |zcu| {
-        // Regardless of errors, `comp.zcu` needs to update its generation number.
-        defer zcu.generation += 1;
         const active = zcu.acquire();
         defer active.release();
         try active.pt.update(main_progress_node, &decl_work_timer);
@@ -7500,6 +7499,9 @@ fn buildOutputFromZig(
         .clang_passthrough_mode = comp.clang_passthrough_mode,
         .skip_linker_dependencies = true,
         .environ_map = comp.environ_map,
+        // Only for `--debug-rt`: a flag of the root module does not change optimized libraries.
+        .auto_inline = if (optimize_mode == .debug) comp.auto_inline else null,
+        .debug_slots = comp.debug_slots,
     }) catch |err| switch (err) {
         error.CreateFail => {
             comp.lockAndSetMiscFailure(misc_task_tag, "sub-compilation of {t} failed: {f}", .{ misc_task_tag, sub_create_diag });

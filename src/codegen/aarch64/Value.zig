@@ -425,7 +425,10 @@ pub const Index = enum(u32) {
                     part_size = next_size;
                     continue;
                 }
-                const register_size: u64 = if (dst_part.isVector(isel) and src_part.isVector(isel)) 16 else 8;
+                // A larger part can still hold a vector register's worth of
+                // floats, which must not be split into general registers.
+                const register_size: u64 = if (part_size > 16 or
+                    (dst_part.isVector(isel) and src_part.isVector(isel))) 16 else 8;
                 if (part_size > register_size) {
                     part_size = register_size;
                     continue;
@@ -1396,33 +1399,7 @@ pub const Index = enum(u32) {
             if (src_ra.isVector()) {
                 assert(start_offset % part_size == 0);
                 assert(start_offset + part_size <= 16);
-                try isel.emit(switch (part_size) {
-                    else => unreachable,
-                    1 => if (dst_ra.isVector())
-                        .dup(dst_ra.b(), src_ra.@"b[]"(@intCast(start_offset)))
-                    else switch (part_vi.signedness(isel)) {
-                        .unsigned => .umov(dst_ra.w(), src_ra.@"b[]"(@intCast(start_offset))),
-                        .signed => .smov(dst_ra.w(), src_ra.@"b[]"(@intCast(start_offset))),
-                    },
-                    2 => if (dst_ra.isVector())
-                        .dup(dst_ra.h(), src_ra.@"h[]"(@intCast(start_offset / 2)))
-                    else switch (part_vi.signedness(isel)) {
-                        .unsigned => .umov(dst_ra.w(), src_ra.@"h[]"(@intCast(start_offset / 2))),
-                        .signed => .smov(dst_ra.w(), src_ra.@"h[]"(@intCast(start_offset / 2))),
-                    },
-                    4 => if (dst_ra.isVector())
-                        .dup(dst_ra.s(), src_ra.@"s[]"(@intCast(start_offset / 4)))
-                    else
-                        .umov(dst_ra.w(), src_ra.@"s[]"(@intCast(start_offset / 4))),
-                    8 => if (dst_ra.isVector())
-                        .dup(dst_ra.d(), src_ra.@"d[]"(@intCast(start_offset / 8)))
-                    else
-                        .umov(dst_ra.x(), src_ra.@"d[]"(@intCast(start_offset / 8))),
-                    16 => if (dst_ra.isVector())
-                        .orr(dst_ra.@"16b"(), src_ra.@"16b"(), .{ .register = src_ra.@"16b"() })
-                    else
-                        unreachable,
-                });
+                try part_vi.emitVectorPart(isel, dst_ra, src_ra, start_offset);
                 const dst_live_vi = isel.live_registers.getPtr(dst_ra);
                 assert(dst_live_vi.* == part_vi);
                 dst_live_vi.* = switch (expected_live_registers.get(dst_ra)) {
@@ -1483,6 +1460,38 @@ pub const Index = enum(u32) {
                 .free => .free,
             };
         }
+    }
+
+    /// Emits the move into `dst_ra`, of either class, of the part `vi` at
+    /// `offset` of the value in the vector register `src_ra`.
+    fn emitVectorPart(vi: Value.Index, isel: *Select, dst_ra: Register.Alias, src_ra: Register.Alias, offset: u64) !void {
+        try isel.emit(switch (vi.size(isel)) {
+            else => unreachable,
+            1 => if (dst_ra.isVector())
+                .dup(dst_ra.b(), src_ra.@"b[]"(@intCast(offset)))
+            else switch (vi.signedness(isel)) {
+                .unsigned => .umov(dst_ra.w(), src_ra.@"b[]"(@intCast(offset))),
+                .signed => .smov(dst_ra.w(), src_ra.@"b[]"(@intCast(offset))),
+            },
+            2 => if (dst_ra.isVector())
+                .dup(dst_ra.h(), src_ra.@"h[]"(@intCast(offset / 2)))
+            else switch (vi.signedness(isel)) {
+                .unsigned => .umov(dst_ra.w(), src_ra.@"h[]"(@intCast(offset / 2))),
+                .signed => .smov(dst_ra.w(), src_ra.@"h[]"(@intCast(offset / 2))),
+            },
+            4 => if (dst_ra.isVector())
+                .dup(dst_ra.s(), src_ra.@"s[]"(@intCast(offset / 4)))
+            else
+                .umov(dst_ra.w(), src_ra.@"s[]"(@intCast(offset / 4))),
+            8 => if (dst_ra.isVector())
+                .dup(dst_ra.d(), src_ra.@"d[]"(@intCast(offset / 8)))
+            else
+                .umov(dst_ra.x(), src_ra.@"d[]"(@intCast(offset / 8))),
+            16 => if (dst_ra.isVector())
+                .orr(dst_ra.@"16b"(), src_ra.@"16b"(), .{ .register = src_ra.@"16b"() })
+            else
+                unreachable,
+        });
     }
 
     /// Whether `Materialize.finish` produces this value where it is
@@ -2191,68 +2200,6 @@ pub const Materialize = struct {
         try mat.finish(isel);
     }
 
-    /// Defines `mat.ra` as the span `offset..offset + size` of the value
-    /// in `src_ra` when either register is a vector register; `finish`'s
-    /// bitfield extract reads and writes general registers only.
-    fn extractPart(mat: Value.Materialize, isel: *Select, src_ra: Register.Alias, offset: u64, size: u64) Error!void {
-        const dst_ra = mat.ra;
-        if (src_ra.isVector()) {
-            if (offset % size != 0 or offset + size > 16)
-                return isel.fail("unsupported part at offset {d} of size {d} of a vector register", .{ offset, size });
-            return isel.emit(switch (size) {
-                else => unreachable,
-                1 => if (dst_ra.isVector())
-                    .dup(dst_ra.b(), src_ra.@"b[]"(@intCast(offset)))
-                else switch (mat.vi.signedness(isel)) {
-                    .unsigned => .umov(dst_ra.w(), src_ra.@"b[]"(@intCast(offset))),
-                    .signed => .smov(dst_ra.w(), src_ra.@"b[]"(@intCast(offset))),
-                },
-                2 => if (dst_ra.isVector())
-                    .dup(dst_ra.h(), src_ra.@"h[]"(@intCast(offset / 2)))
-                else switch (mat.vi.signedness(isel)) {
-                    .unsigned => .umov(dst_ra.w(), src_ra.@"h[]"(@intCast(offset / 2))),
-                    .signed => .smov(dst_ra.w(), src_ra.@"h[]"(@intCast(offset / 2))),
-                },
-                4 => if (dst_ra.isVector())
-                    .dup(dst_ra.s(), src_ra.@"s[]"(@intCast(offset / 4)))
-                else
-                    .umov(dst_ra.w(), src_ra.@"s[]"(@intCast(offset / 4))),
-                8 => if (dst_ra.isVector())
-                    .dup(dst_ra.d(), src_ra.@"d[]"(@intCast(offset / 8)))
-                else
-                    .umov(dst_ra.x(), src_ra.@"d[]"(@intCast(offset / 8))),
-            });
-        }
-        // A general register into a vector register: extract into a
-        // general register, then move it across.
-        assert(dst_ra.isVector() and offset + size <= 8);
-        const part_ra = try isel.allocIntReg();
-        defer isel.freeReg(part_ra);
-        try isel.emit(part_size: switch (size) {
-            else => unreachable,
-            1 => continue :part_size 4,
-            2 => if (isel.target.cpu.has(.aarch64, .fullfp16))
-                .fmov(dst_ra.h(), .{ .register = part_ra.w() })
-            else
-                continue :part_size 4,
-            4 => .fmov(dst_ra.s(), .{ .register = part_ra.w() }),
-            8 => .fmov(dst_ra.d(), .{ .register = part_ra.x() }),
-        });
-        try isel.emit(switch (offset + size) {
-            else => unreachable,
-            1...4 => |end_offset| .ubfm(part_ra.w(), src_ra.w(), .{
-                .N = .word,
-                .immr = @intCast(8 * offset),
-                .imms = @intCast(8 * end_offset - 1),
-            }),
-            5...8 => |end_offset| .ubfm(part_ra.x(), src_ra.x(), .{
-                .N = .doubleword,
-                .immr = @intCast(8 * offset),
-                .imms = @intCast(8 * end_offset - 1),
-            }),
-        });
-    }
-
     pub fn finish(mat: Value.Materialize, isel: *Select) Error!void {
         const live_vi = isel.live_registers.getPtr(mat.ra);
         assert(live_vi.* == .allocating);
@@ -2262,11 +2209,19 @@ pub const Materialize = struct {
         free: while (true) {
             if (vi.get(isel).flags.is_padding) break :free try mat.emitUndefined(isel, size);
             if (vi.register(isel)) |ra| {
-                // A part of a value held whole in a register of the other
-                // kind, or in a vector register: the float field of a
-                // struct still in its argument registers, say.
-                if (ra != mat.ra and vi != mat.vi and (mat.ra.isVector() or ra.isVector()))
-                    break :free try mat.extractPart(isel, ra, offset, size);
+                // This is a part of the value in `ra`, in a register of either
+                // class: the float payload of an optional returned in a
+                // general register is itself used in a vector register.
+                if (ra != mat.ra and vi != mat.vi) {
+                    if (ra.isVector()) break :free try mat.vi.emitVectorPart(isel, mat.ra, ra, offset);
+                    if (mat.ra.isVector()) {
+                        if (offset == 0 and size <= 4)
+                            break :free try isel.emit(.fmov(mat.ra.s(), .{ .register = ra.w() }));
+                        // `mat.ra` is the only register that is sure to be free.
+                        if (offset != 0) try isel.emit(.ushr(mat.ra.@"2d"(), mat.ra.@"2d"(), @intCast(8 * offset)));
+                        break :free try isel.emit(.fmov(mat.ra.d(), .{ .register = ra.x() }));
+                    }
+                }
                 if (ra != mat.ra) break :free try isel.emit(if (vi == mat.vi) if (mat.ra.isVector()) switch (size) {
                     else => unreachable,
                     1 => if (ra.isVector())

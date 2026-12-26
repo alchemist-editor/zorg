@@ -673,7 +673,11 @@ const Future = struct {
     ) Allocator.Error!*Future {
         const max_context_misalignment = context_alignment.toByteUnits() -| @alignOf(Future);
         const worst_case_context_offset = context_alignment.forward(@sizeOf(Future) + max_context_misalignment);
-        const worst_case_result_offset = result_alignment.forward(worst_case_context_offset + context.len);
+
+        const max_result_misalignment = result_alignment.toByteUnits() -| @alignOf(Future);
+        const worst_case_result_offset = result_alignment.forward(worst_case_context_offset + context.len +
+            max_result_misalignment);
+
         const alloc_len = worst_case_result_offset + result_len;
 
         const future: *Future = @ptrCast(@alignCast(try gpa.alignedAlloc(u8, .of(Future), alloc_len)));
@@ -2858,10 +2862,14 @@ fn batchAwaitConcurrent(userdata: ?*anyopaque, b: *Io.Batch, timeout: Io.Timeout
         }
     } = .{ .gpa = t.allocator, .batch = b, .slice = &poll_buffer, .len = 0 };
     {
+        var prev_index: Io.Operation.OptionalIndex = .none;
         var index = b.submitted.head;
         while (index != .none) {
             const storage = &b.storage[index.toIndex()];
             const submission = storage.submission;
+            const next_index = submission.node.next;
+            defer index = next_index;
+
             switch (submission.operation) {
                 .file_read_streaming => |o| try poll_storage.add(o.file.handle, posix.POLL.IN | posix.POLL.ERR),
                 .file_write_streaming => |o| try poll_storage.add(o.file.handle, posix.POLL.OUT | posix.POLL.ERR),
@@ -2881,12 +2889,18 @@ fn batchAwaitConcurrent(userdata: ?*anyopaque, b: *Io.Batch, timeout: Io.Timeout
                         };
                         data_i += msg.data.len;
                     } else .{ null, o.message_buffer.len } };
+                    switch (prev_index) {
+                        .none => b.submitted.head = next_index,
+                        else => b.storage[prev_index.toIndex()].submission.node.next = next_index,
+                    }
+                    if (next_index == .none) b.submitted.tail = prev_index;
                     switch (b.completed.tail) {
                         .none => b.completed.head = index,
                         else => |tail_index| b.storage[tail_index.toIndex()].completion.node.next = index,
                     }
-                    storage.* = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
                     b.completed.tail = index;
+                    storage.* = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
+                    continue;
                 },
                 .net_send => |*o| nb: {
                     const result: Io.Operation.Result = .{
@@ -2910,17 +2924,23 @@ fn batchAwaitConcurrent(userdata: ?*anyopaque, b: *Io.Batch, timeout: Io.Timeout
                             break :o .{ null, sent };
                         },
                     };
+                    switch (prev_index) {
+                        .none => b.submitted.head = next_index,
+                        else => b.storage[prev_index.toIndex()].submission.node.next = next_index,
+                    }
+                    if (next_index == .none) b.submitted.tail = prev_index;
                     switch (b.completed.tail) {
                         .none => b.completed.head = index,
                         else => |tail_index| b.storage[tail_index.toIndex()].completion.node.next = index,
                     }
-                    storage.* = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
                     b.completed.tail = index;
+                    storage.* = .{ .completion = .{ .node = .{ .next = .none }, .result = result } };
+                    continue;
                 },
                 .net_read => |o| try poll_storage.add(o.socket_handle, posix.POLL.IN | posix.POLL.ERR),
                 .net_write => |o| try poll_storage.add(o.socket_handle, posix.POLL.OUT | posix.POLL.ERR),
             }
-            index = submission.node.next;
+            prev_index = index;
         }
     }
     switch (poll_storage.len) {
@@ -14905,8 +14925,8 @@ fn lookupDns(
             const recv_err, const recv_n = socket.receiveManyTimeout(t_io, &message_buffer, buf, .{}, timeout);
             for (message_buffer[0..recv_n]) |*received_message| {
                 const reply = received_message.data;
-                // Ignore non-identifiable packets.
-                if (reply.len < 4) continue;
+                // Ignore non-identifiable or truncated packets.
+                if (reply.len < 4 or received_message.flags.trunc) continue;
 
                 // Ignore replies from addresses we didn't send to.
                 const ns = for (mapped_nameservers) |*ns| {
@@ -14927,7 +14947,9 @@ fn lookupDns(
                 // server failure, and ignore all other codes such as refusal.
                 switch (reply[3] & 15) {
                     0, 3 => {
-                        answer.* = reply;
+                        const saved = answer_buffer[answer_buffer_i..][0..reply.len];
+                        @memmove(saved, reply);
+                        answer.* = saved;
                         answer_buffer_i += reply.len;
                         answers_remaining -= 1;
                         if (answer_buffer.len - answer_buffer_i == 0) break :send;
@@ -15768,8 +15790,6 @@ fn childCleanupWindows(child: *process.Child) void {
 }
 
 fn childWaitPosix(child: *process.Child) process.Child.WaitError!process.Child.Term {
-    defer childCleanupPosix(child);
-
     const pid = child.id.?;
 
     var ru: posix.rusage = undefined;
@@ -15781,6 +15801,7 @@ fn childWaitPosix(child: *process.Child) process.Child.WaitError!process.Child.T
         while (true) switch (posix.errno(posix.system.wait4(pid, &status, 0, ru_ptr))) {
             .SUCCESS => {
                 syscall.finish();
+                childCleanupPosix(child);
                 if (ru_ptr) |p| child.resource_usage_statistics.rusage = p.*;
                 return statusToTerm(@bitCast(status));
             },
@@ -15800,6 +15821,7 @@ fn childWaitPosix(child: *process.Child) process.Child.WaitError!process.Child.T
         while (true) switch (linux.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED, ru_ptr))) {
             .SUCCESS => {
                 syscall.finish();
+                childCleanupPosix(child);
                 if (ru_ptr) |p| child.resource_usage_statistics.rusage = p.*;
                 const status: u32 = @bitCast(info.fields.common.second.sigchld.status);
                 const code: linux.CLD = @fromBackingInt(@intCast(info.code));
@@ -15824,6 +15846,7 @@ fn childWaitPosix(child: *process.Child) process.Child.WaitError!process.Child.T
     while (true) switch (posix.errno(posix.system.waitpid(pid, &status, 0))) {
         .SUCCESS => {
             syscall.finish();
+            childCleanupPosix(child);
             return statusToTerm(@bitCast(status));
         },
         .INTR => {

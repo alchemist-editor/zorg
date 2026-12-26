@@ -15,7 +15,6 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const log = std.log.scoped(.zcu);
 const deps_log = std.log.scoped(.zcu_deps);
-const refs_log = std.log.scoped(.zcu_refs);
 const BigIntConst = std.math.big.int.Const;
 const BigIntMutable = std.math.big.int.Mutable;
 const Target = std.Target;
@@ -103,6 +102,8 @@ multi_exports: std.array_hash_map.Auto(AnalUnit, extern struct {
     index: u32,
     len: u32,
 }) = .{},
+/// Whether the linker was given any exports, which it must forget once there are none.
+linker_has_exports: bool = false,
 
 /// Key is the digest returned by `Builtin.hash`; value is the corresponding module.
 builtin_modules: std.array_hash_map.Auto(Cache.BinDigest, *Module) = .empty,
@@ -297,10 +298,9 @@ retryable_failures: std.ArrayList(AnalUnit) = .empty,
 /// `resolveReferences` will use these as the root of its reachability traversal.
 analysis_roots_buffer: [5]*Module,
 analysis_roots_len: usize = 0,
-/// This is the cached result of `Zcu.resolveReferences`. It is computed on-demand, and
-/// reset to `null` when any semantic analysis occurs (since this invalidates the data).
-/// Allocated into `gpa`.
-resolved_references: ?std.array_hash_map.Auto(AnalUnit, ?ResolvedReference) = null,
+/// This is the cached result of `Zcu.resolveReferences`. It is computed
+/// on-demand, and records the changes to the reference graph since then. Allocated into `gpa`.
+references: ?References = null,
 
 /// If `true`, then semantic analysis must not occur on this update due to AstGen errors.
 /// Essentially the entire pipeline after AstGen, including Sema, codegen, and link, is skipped.
@@ -356,11 +356,20 @@ inline_depth: u32 = 0,
 /// Functions whose inlining and codegen wait until analysis is back at its root, where their
 /// callees can be analyzed first (see `Zcu.PerThread.analyzeFuncBody`). In analysis order.
 inline_deferred: std.ArrayList(DeferredFuncBody) = .empty,
+/// The last `generation` in which a type layout or the type of a `Nav` was outdated. Either can change
+/// the code generated from AIR that is itself unchanged, for example a field offset, and the callers
+/// that hold a copy of the AIR have no dependency on it.
+inline_context_generation: ?u32 = null,
 /// Populated with `--debug-inline-stats`.
 inline_stats: if (build_options.enable_debug_extensions) Air.Inline.Stats else void =
     if (build_options.enable_debug_extensions) .{} else {},
 
 generation: u32 = 0,
+
+/// Only used for incremental compilation. Only access from the Sema thread.
+value_layout_deps_cache: value_layout_deps.Cache = .empty,
+/// Only used for incremental compilation.
+layout_changes: value_layout_deps.Changes = .empty,
 
 /// Only access from the Sema thread.
 anon_name_counter: u32,
@@ -390,6 +399,8 @@ pub const TransitiveFailureReason = union(enum) {
     lost_tracking: InternPool.TrackedInst.Index,
     failed_unit: AnalUnit,
     func_nav_val_changed: InternPool.Index,
+    /// The unit was made for this comptime-known value, which does not fit its type anymore.
+    stale_value: InternPool.Index,
 };
 
 pub const IncrementalDebugState = struct {
@@ -438,6 +449,8 @@ pub const IncrementalDebugState = struct {
 };
 
 pub const PerThread = @import("Zcu/PerThread.zig");
+pub const value_layout_deps = @import("Zcu/value_layout_deps.zig");
+pub const References = @import("Zcu/References.zig");
 
 pub const ImportTableAdapter = struct {
     zcu: *const Zcu,
@@ -1055,6 +1068,22 @@ pub const File = struct {
     /// we invalidate the corresponding `source_file` dependency, and reset it to `false`.
     zoir_invalidated: bool,
 
+    /// The results for all imports in `zir`, in the same order. `null` if they are not known yet.
+    /// They depend only on `zir`, `path` and `mod`. Allocated into `gpa`.
+    imports: ?[]const Import = null,
+    /// Whether all files which `zir` imports by path are in `Zcu.import_table`.
+    imports_discovered: bool = false,
+
+    pub const Import = union(enum) {
+        file: struct {
+            index: Zcu.File.Index,
+            /// See `Reference.import.module`.
+            module: ?*Module,
+        },
+        module_not_found,
+        illegal_zig_import,
+    };
+
     pub const Path = struct {
         root: enum {
             cwd,
@@ -1097,6 +1126,15 @@ pub const File = struct {
         file.unloadTree(gpa);
         file.unloadSource(gpa);
         file.unloadZir(gpa);
+        file.unloadImports(gpa);
+        file.imports_discovered = false;
+    }
+
+    pub fn unloadImports(file: *File, gpa: Allocator) void {
+        if (file.imports) |imports| {
+            gpa.free(imports);
+            file.imports = null;
+        }
     }
 
     pub fn unloadTree(file: *File, gpa: Allocator) void {
@@ -2844,7 +2882,7 @@ pub const LazySrcLoc = struct {
         /// where in semantic analysis the value got set.
         pub const TracedOffset = struct {
             x: Ast.Node.Offset,
-            trace: std.debug.Trace = std.debug.Trace.init,
+            trace: if (want_tracing) std.debug.Trace else void = if (want_tracing) .init,
 
             const want_tracing = false;
         };
@@ -2953,6 +2991,8 @@ pub fn deinit(zcu: *Zcu) void {
 
         for (zcu.inline_cache.values()) |cached| cached.destroy(gpa);
         zcu.inline_cache.deinit(gpa);
+        zcu.value_layout_deps_cache.deinit(gpa);
+        zcu.layout_changes.deinit(gpa);
         for (zcu.inline_deferred.items) |*deferred| deferred.air.deinit(gpa);
         zcu.inline_deferred.deinit(gpa);
         if (build_options.enable_debug_extensions) zcu.inline_stats.deinit(gpa);
@@ -3017,7 +3057,7 @@ pub fn deinit(zcu: *Zcu) void {
         zcu.all_type_references.deinit(gpa);
         zcu.free_type_references.deinit(gpa);
 
-        if (zcu.resolved_references) |*r| r.deinit(gpa);
+        zcu.clearReferences();
 
         if (comp.debugIncremental()) {
             zcu.incremental_debug_state.deinit(gpa);
@@ -3248,6 +3288,10 @@ pub fn markDependeeOutdated(
 ) !void {
     const gpa = zcu.comp.gpa;
     deps_log.debug("outdated dependee: {f}", .{zcu.fmtDependee(dependee)});
+    switch (dependee) {
+        .type_layout, .nav_ty => zcu.inline_context_generation = zcu.generation,
+        else => {},
+    }
     var it = zcu.intern_pool.dependencyIterator(dependee);
     if (std.debug.runtime_safety) zcu.outdated_lock.lockUncancelable(zcu.comp.io);
     defer if (std.debug.runtime_safety) zcu.outdated_lock.unlock(zcu.comp.io);
@@ -3926,7 +3970,7 @@ pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
     zcu.intern_pool.removeDependenciesForDepender(gpa, unit);
 
     // References
-    zcu.clearCachedResolvedReferences();
+    zcu.referencesChange(unit);
     unit_refs: {
         const kv = zcu.reference_table.fetchSwapRemove(unit) orelse break :unit_refs;
         var idx = kv.value;
@@ -3989,7 +4033,7 @@ pub fn addUnitReference(
 ) Allocator.Error!void {
     const gpa = zcu.gpa;
 
-    zcu.clearCachedResolvedReferences();
+    zcu.referencesChange(src_unit);
 
     try zcu.reference_table.ensureUnusedCapacity(gpa, 1);
 
@@ -4015,7 +4059,7 @@ pub fn addUnitReference(
 pub fn addTypeReference(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPool.Index, ref_src: LazySrcLoc) Allocator.Error!void {
     const gpa = zcu.gpa;
 
-    zcu.clearCachedResolvedReferences();
+    zcu.referencesChange(src_unit);
 
     try zcu.type_reference_table.ensureUnusedCapacity(gpa, 1);
 
@@ -4037,9 +4081,18 @@ pub fn addTypeReference(zcu: *Zcu, src_unit: AnalUnit, referenced_type: InternPo
     gop.value_ptr.* = @intCast(ref_idx);
 }
 
-fn clearCachedResolvedReferences(zcu: *Zcu) void {
-    if (zcu.resolved_references) |*r| r.deinit(zcu.gpa);
-    zcu.resolved_references = null;
+/// Must be called before the references of `unit` change.
+fn referencesChange(zcu: *Zcu, unit: AnalUnit) void {
+    const refs = if (zcu.references) |*refs| refs else return;
+    refs.unitChanges(zcu, unit) catch |err| switch (err) {
+        // There is no need to propagate this error, because everything can be visited again.
+        error.OutOfMemory => zcu.clearReferences(),
+    };
+}
+
+fn clearReferences(zcu: *Zcu) void {
+    if (zcu.references) |*refs| refs.deinit(zcu.gpa);
+    zcu.references = null;
 }
 
 pub fn errorSetBits(zcu: *const Zcu) u16 {
@@ -4319,211 +4372,37 @@ pub const ResolvedReference = struct {
 /// If an `AnalUnit` is not in the returned map, it is unreferenced.
 /// The returned hashmap is owned by the `Zcu`, so should not be freed by the caller.
 /// This hashmap is cached, so repeated calls to this function are cheap.
-pub fn resolveReferences(zcu: *Zcu) Allocator.Error!*const std.array_hash_map.Auto(AnalUnit, ?ResolvedReference) {
-    if (zcu.resolved_references == null) {
-        zcu.resolved_references = try zcu.resolveReferencesInner();
+/// To find out whether a unit is referenced, use `isReachable`.
+pub fn resolveReferences(zcu: *Zcu) Allocator.Error!*const References.UnitMap {
+    if (zcu.references) |*refs| {
+        if (refs.isCurrent(zcu) and refs.traces_valid) return &refs.units;
+        zcu.clearReferences();
     }
-    return &zcu.resolved_references.?;
+    zcu.references = try .init(zcu);
+    return &zcu.references.?.units;
 }
-fn resolveReferencesInner(zcu: *Zcu) Allocator.Error!std.array_hash_map.Auto(AnalUnit, ?ResolvedReference) {
-    const trace = tracy.trace(@src());
-    defer trace.end();
 
-    const gpa = zcu.gpa;
-    const comp = zcu.comp;
-    const ip = &zcu.intern_pool;
-
-    var units: std.array_hash_map.Auto(AnalUnit, ?ResolvedReference) = .empty;
-    var types: std.array_hash_map.Auto(InternPool.Index, ?ResolvedReference) = .empty;
-    defer {
-        units.deinit(gpa);
-        types.deinit(gpa);
+/// Whether `resolveReferences` contains `unit`. Usually much faster after an incremental update.
+pub fn isReachable(zcu: *Zcu, unit: AnalUnit) Allocator.Error!bool {
+    try zcu.correctReferences();
+    if (zcu.references) |*refs| {
+        if (!refs.units.contains(unit)) return false;
+        if (!refs.uncertain_units.contains(unit)) return true;
     }
+    return (try zcu.resolveReferences()).contains(unit);
+}
 
-    // This is not a sufficient size, but an approximate lower bound.
-    try units.ensureTotalCapacity(gpa, @intCast(zcu.reference_table.count()));
+fn correctReferences(zcu: *Zcu) Allocator.Error!void {
+    const refs = if (zcu.references) |*refs| refs else return;
+    if (refs.isCurrent(zcu)) return;
+    errdefer zcu.clearReferences();
+    if (!try refs.correct(zcu)) zcu.clearReferences();
+}
 
-    try types.ensureTotalCapacity(gpa, zcu.analysis_roots_len);
-    for (zcu.analysisRoots()) |mod| {
-        const file = zcu.module_roots.get(mod).?.unwrap() orelse continue;
-        const root_ty = zcu.fileRootType(file);
-        if (root_ty == .none) continue;
-        types.putAssumeCapacityNoClobber(root_ty, null);
-    }
-
-    var unit_idx: usize = 0;
-    var type_idx: usize = 0;
-    while (true) {
-        if (type_idx < types.count()) {
-            const ty = types.keys()[type_idx];
-            const referencer = types.values()[type_idx];
-            type_idx += 1;
-
-            refs_log.debug("handle type '{f}'", .{Type.fromInterned(ty).containerTypeName(ip).fqn.fmt(ip)});
-
-            // Queue any decls within this type which would be automatically analyzed.
-            // Keep in sync with analysis queueing logic in `Zcu.PerThread.ScanDeclIter.scanDecl`.
-            const ns = Type.fromInterned(ty).getNamespace(zcu).unwrap().?;
-            for (zcu.namespacePtr(ns).comptime_decls.items) |cu| {
-                // `comptime` decls are always analyzed.
-                const unit: AnalUnit = .wrap(.{ .@"comptime" = cu });
-                const gop = try units.getOrPut(gpa, unit);
-                if (!gop.found_existing) {
-                    refs_log.debug("type '{f}': ref comptime %{}", .{
-                        Type.fromInterned(ty).containerTypeName(ip).fqn.fmt(ip),
-                        @backingInt(ip.getComptimeUnit(cu).zir_index.resolve(ip) orelse continue),
-                    });
-                    gop.value_ptr.* = referencer;
-                }
-            }
-            for (zcu.namespacePtr(ns).test_decls.items) |nav_id| {
-                const nav = ip.getNav(nav_id);
-                // `test` declarations are analyzed depending on the test filter.
-                const inst_info = nav.analysis.?.zir_index.resolveFull(ip) orelse continue;
-                const file = zcu.fileByIndex(inst_info.file);
-                const decl = file.zir.?.getDeclaration(inst_info.inst);
-
-                if (!comp.config.is_test or file.mod != zcu.main_mod) continue;
-
-                const want_analysis = switch (decl.kind) {
-                    .@"const", .@"var" => unreachable,
-                    .@"comptime" => unreachable,
-                    .unnamed_test => true,
-                    .@"test", .decltest => a: {
-                        const fqn_slice = nav.fqn.toSlice(ip);
-                        if (comp.test_filters.len > 0) {
-                            for (comp.test_filters) |test_filter| {
-                                if (std.mem.find(u8, fqn_slice, test_filter) != null) break;
-                            } else break :a false;
-                        }
-                        break :a true;
-                    },
-                };
-                if (want_analysis) {
-                    {
-                        const gop = try units.getOrPut(gpa, .wrap(.{ .nav_val = nav_id }));
-                        if (!gop.found_existing) {
-                            refs_log.debug("type '{f}': ref test %{}", .{
-                                Type.fromInterned(ty).containerTypeName(ip).fqn.fmt(ip),
-                                @backingInt(inst_info.inst),
-                            });
-                            gop.value_ptr.* = referencer;
-                        }
-                    }
-                    // Non-fatal AstGen errors could mean this test decl failed
-                    if (nav.resolved != null and nav.resolved.?.value != .none) {
-                        const gop = try units.getOrPut(gpa, .wrap(.{ .func = nav.resolved.?.value }));
-                        if (!gop.found_existing) gop.value_ptr.* = referencer;
-                    }
-                }
-            }
-            for (zcu.namespacePtr(ns).pub_decls.keys()) |nav| {
-                // These are named declarations. They are analyzed only if marked `export`.
-                const inst_info = ip.getNav(nav).analysis.?.zir_index.resolveFull(ip) orelse continue;
-                const file = zcu.fileByIndex(inst_info.file);
-                const decl = file.zir.?.getDeclaration(inst_info.inst);
-                if (decl.linkage == .@"export") {
-                    const unit: AnalUnit = .wrap(.{ .nav_val = nav });
-                    const gop = try units.getOrPut(gpa, unit);
-                    if (!gop.found_existing) {
-                        refs_log.debug("type '{f}': ref named %{}", .{
-                            Type.fromInterned(ty).containerTypeName(ip).fqn.fmt(ip),
-                            @backingInt(inst_info.inst),
-                        });
-                        gop.value_ptr.* = referencer;
-                    }
-                }
-            }
-            for (zcu.namespacePtr(ns).priv_decls.keys()) |nav| {
-                // These are named declarations. They are analyzed only if marked `export`.
-                const inst_info = ip.getNav(nav).analysis.?.zir_index.resolveFull(ip) orelse continue;
-                const file = zcu.fileByIndex(inst_info.file);
-                const decl = file.zir.?.getDeclaration(inst_info.inst);
-                if (decl.linkage == .@"export") {
-                    const unit: AnalUnit = .wrap(.{ .nav_val = nav });
-                    const gop = try units.getOrPut(gpa, unit);
-                    if (!gop.found_existing) {
-                        refs_log.debug("type '{f}': ref named %{}", .{
-                            Type.fromInterned(ty).containerTypeName(ip).fqn.fmt(ip),
-                            @backingInt(inst_info.inst),
-                        });
-                        gop.value_ptr.* = referencer;
-                    }
-                }
-            }
-            continue;
-        }
-        if (unit_idx < units.count()) {
-            const unit = units.keys()[unit_idx];
-            unit_idx += 1;
-
-            // `nav_val` and `nav_ty` reference each other *implicitly* to save memory.
-            // Likewise for `type_layout` and `struct_defaults` of a struct type.
-            queue_paired: {
-                const other: AnalUnit = .wrap(switch (unit.unwrap()) {
-                    .nav_val => |n| .{ .nav_ty = n },
-                    .nav_ty => |n| .{ .nav_val = n },
-                    .struct_defaults => |ty| .{ .type_layout = ty },
-                    .type_layout => |ty| switch (ip.indexToKey(ty)) {
-                        .struct_type => .{ .struct_defaults = ty },
-                        .union_type, .enum_type, .opaque_type => break :queue_paired,
-                        else => unreachable,
-                    },
-                    .@"comptime", .func, .memoized_state => break :queue_paired,
-                });
-                const gop = try units.getOrPut(gpa, other);
-                if (gop.found_existing) break :queue_paired;
-                gop.value_ptr.* = units.values()[unit_idx - 1]; // same reference location
-            }
-
-            refs_log.debug("handle unit '{f}'", .{zcu.fmtAnalUnit(unit)});
-
-            if (zcu.reference_table.get(unit)) |first_ref_idx| {
-                assert(first_ref_idx != std.math.maxInt(u32));
-                var ref_idx = first_ref_idx;
-                while (ref_idx != std.math.maxInt(u32)) {
-                    const ref = zcu.all_references.items[ref_idx];
-                    const gop = try units.getOrPut(gpa, ref.referenced);
-                    if (!gop.found_existing) {
-                        refs_log.debug("unit '{f}': ref unit '{f}'", .{
-                            zcu.fmtAnalUnit(unit),
-                            zcu.fmtAnalUnit(ref.referenced),
-                        });
-                        gop.value_ptr.* = .{
-                            .referencer = unit,
-                            .src = ref.src,
-                            .inline_frame = ref.inline_frame,
-                        };
-                    }
-                    ref_idx = ref.next;
-                }
-            }
-            if (zcu.type_reference_table.get(unit)) |first_ref_idx| {
-                assert(first_ref_idx != std.math.maxInt(u32));
-                var ref_idx = first_ref_idx;
-                while (ref_idx != std.math.maxInt(u32)) {
-                    const ref = zcu.all_type_references.items[ref_idx];
-                    const gop = try types.getOrPut(gpa, ref.referenced);
-                    if (!gop.found_existing) {
-                        refs_log.debug("unit '{f}': ref type '{f}'", .{
-                            zcu.fmtAnalUnit(unit),
-                            Type.fromInterned(ref.referenced).containerTypeName(ip).fqn.fmt(ip),
-                        });
-                        gop.value_ptr.* = .{
-                            .referencer = unit,
-                            .src = ref.src,
-                            .inline_frame = .none,
-                        };
-                    }
-                    ref_idx = ref.next;
-                }
-            }
-            continue;
-        }
-        break;
-    }
-
-    return units.move();
+/// For `--debug-check-incremental`. Panics if the kept references are wrong.
+pub fn checkReferences(zcu: *Zcu) Allocator.Error!void {
+    try zcu.correctReferences();
+    if (zcu.references) |*refs| try refs.check(zcu);
 }
 
 pub fn analysisRoots(zcu: *Zcu) []*Module {
@@ -5044,6 +4923,8 @@ fn explainWhyFileIsInModule(
 }
 
 pub fn addDependencyLoopErrors(zcu: *Zcu, eb: *std.zig.ErrorBundle.Wip) Allocator.Error!void {
+    if (zcu.dependency_loops.count() == 0) return;
+
     const gpa = zcu.comp.gpa;
 
     const all_references = try zcu.resolveReferences();
@@ -5465,6 +5346,7 @@ pub const CodegenTaskPool = struct {
         zcu: *Zcu,
         func_index: InternPool.Index,
         air: *Air,
+        uninlined_air: ?Air,
         /// If `true`, this function will take ownership of `air`, freeing it after codegen
         /// completes; it is not assumed that `air` will outlive this function. If `false`,
         /// codegen will operate on `air` via the given pointer, which it is assumed will
@@ -5476,9 +5358,11 @@ pub const CodegenTaskPool = struct {
         // To avoid consuming an excessive amount of memory, there is a limit on the total number of AIR
         // bytes which can be in the codegen/link pipeline at one time. If we exceed this limit, we must
         // wait for codegen/link to finish some WIP functions so they catch up with us.
-        const actual_air_bytes: u32 = @intCast(air.instructions.len * 5 + air.extra.items.len * 4);
+        assert(uninlined_air == null or move_air);
+        const actual_air_bytes = air.instructions.len * 5 + air.extra.items.len * 4 +
+            if (uninlined_air) |original| original.instructions.len * 5 + original.extra.items.len * 4 else 0;
         // We need to let all AIR through eventually, even if one function exceeds `max_air_bytes_in_flight`.
-        const effective_air_bytes: u32 = @min(actual_air_bytes, max_air_bytes_in_flight);
+        const effective_air_bytes: u32 = @intCast(@min(actual_air_bytes, max_air_bytes_in_flight));
         assert(effective_air_bytes > 0);
 
         const index: Index = index: {
@@ -5506,10 +5390,10 @@ pub const CodegenTaskPool = struct {
         assert(zcu.pending_codegen_jobs.fetchAdd(1, .monotonic) > 0); // the "Code Generation" node is still active
         assert(pool.task_funcs[@backingInt(index)] == .none);
         pool.task_funcs[@backingInt(index)] = func_index;
-        pool.task_air_bytes[@backingInt(index)] = actual_air_bytes;
+        pool.task_air_bytes[@backingInt(index)] = effective_air_bytes;
         pool.task_futures[@backingInt(index)] = if (move_air) io.async(
             workerCodegenOwnedAir,
-            .{ zcu, func_index, air.* },
+            .{ zcu, func_index, air.*, uninlined_air },
         ) else io.async(
             workerCodegenExternalAir,
             .{ zcu, func_index, air },
@@ -5553,16 +5437,19 @@ pub const CodegenTaskPool = struct {
         zcu: *Zcu,
         func_index: InternPool.Index,
         orig_air: Air,
+        uninlined_air: ?Air,
     ) CodegenResult {
         // We own `air` now, so we are responsbile for freeing it.
         var air = orig_air;
         defer air.deinit(zcu.comp.gpa);
+        var original = uninlined_air;
+        defer if (original) |*backup| backup.deinit(zcu.comp.gpa);
         const io = zcu.comp.io;
         const tid: Zcu.PerThread.Id = .acquire(io);
         defer tid.release(io);
         const active = zcu.activate(tid);
         defer active.deactivate();
-        return active.pt.runCodegen(func_index, &air);
+        return active.pt.runCodegen(func_index, &air, if (original) |*backup| backup else null);
     }
     fn workerCodegenExternalAir(
         zcu: *Zcu,
@@ -5574,7 +5461,7 @@ pub const CodegenTaskPool = struct {
         defer tid.release(io);
         const active = zcu.activate(tid);
         defer active.deactivate();
-        return active.pt.runCodegen(func_index, air);
+        return active.pt.runCodegen(func_index, air, null);
     }
 };
 

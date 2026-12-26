@@ -145,6 +145,34 @@ fn ensureLayoutResolvedInner(sema: *Sema, ty: Type, orig_ty: Type, reason: *cons
     }
 }
 
+/// Adds incremental dependencies on the layouts that decide the bytes of the comptime-known `val`,
+/// which comes from outside of the unit being analyzed. `val` may be a type. This is necessary because
+/// an unchanged value can have different bytes in the next update, see `Zcu.value_layout_deps`.
+pub fn declareValueLayoutDependencies(sema: *Sema, val: InternPool.Index, src: LazySrcLoc) SemaError!void {
+    const zcu = sema.pt.zcu;
+    if (!zcu.comp.config.incremental) return;
+    const cache = &zcu.value_layout_deps_cache;
+    const range = try cache.get(zcu.gpa, &zcu.intern_pool, zcu.generation, val);
+    var skipped = false;
+    for (range.start..range.start + range.len) |i| {
+        const ty = cache.containers.items[i];
+        if (sema.dependencies.contains(.{ .type_layout = ty })) continue;
+        // The value does not need this layout more than its creator did, so this is no dependency loop.
+        if (zcu.analysis_in_progress.contains(.wrap(.{ .type_layout = ty }))) {
+            skipped = true;
+            continue;
+        }
+        try sema.ensureLayoutResolved(.fromInterned(ty), src, .constant);
+    }
+    if (range.len == 0 or skipped or cache.fresh.contains(val)) return;
+    if (try Zcu.value_layout_deps.isStale(zcu.gpa, &zcu.intern_pool, &cache.fresh, val)) {
+        // The value cannot exist anymore, so nothing references this unit.
+        return sema.failTransitive(.{ .stale_value = val });
+    }
+    // A loop can load every element of a large table.
+    try cache.fresh.put(zcu.gpa, val, {});
+}
+
 /// Asserts that `ty` is a non-tuple `struct` type, and ensures that its fields' default values
 /// are resolved. Adds incremental dependencies tracking the required type resolution.
 ///
@@ -229,6 +257,15 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
                     try sema.errNote(src, msg, "previous field at index '{d}'", .{prev_field_index});
                     break :msg msg;
                 });
+            }
+        }
+        // The field types and the values of `comptime` fields come from the unit which created this type,
+        // so nothing below analyzes how they were made.
+        for (0..struct_obj.field_types.len) |field_index| {
+            const field_src = block.src(.{ .container_field_type = @intCast(field_index) });
+            try sema.declareValueLayoutDependencies(struct_obj.field_types.get(ip)[field_index], field_src);
+            if (struct_obj.field_is_comptime_bits.get(ip, field_index)) {
+                try sema.declareValueLayoutDependencies(struct_obj.field_defaults.get(ip)[field_index], field_src);
             }
         }
     } else {
@@ -644,7 +681,11 @@ pub fn resolveStructDefaults(sema: *Sema, struct_ty: Type) CompileError!void {
 
     if (struct_obj.is_reified) {
         // `Sema.zirReifyStruct` has already populated the default field values *and* (by loading
-        // the default values from pointers) validated their types, so we have nothing to do.
+        // the default values from pointers) validated their types, so we only need dependencies.
+        for (0..struct_obj.field_defaults.len) |field_index| {
+            const default_val = struct_obj.field_defaults.get(ip)[field_index];
+            if (default_val != .none) try sema.declareValueLayoutDependencies(default_val, struct_ty.srcLoc(zcu));
+        }
         return;
     }
 
@@ -867,6 +908,11 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
             // generated tag type, because we populated that from the union ZIR!
             assert(enum_obj.owner_union != union_ty.toIntern());
             return failUnionFieldMismatch(sema, &block, union_field_names, enum_tag_ty, &enum_obj);
+        }
+        // As for reified structs, nothing else depends on the values in the field types.
+        for (0..union_obj.field_types.len) |field_index| {
+            const field_src = block.src(.{ .container_field_type = @intCast(field_index) });
+            try sema.declareValueLayoutDependencies(union_obj.field_types.get(ip)[field_index], field_src);
         }
     } else {
         // Declared unions do not have field types or aligns populated yet.

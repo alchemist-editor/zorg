@@ -2609,6 +2609,15 @@ fn failWithInvalidPtrArithmetic(sema: *Sema, block: *Block, src: LazySrcLoc, ari
     return sema.failWithOwnedErrorMsg(block, msg);
 }
 
+fn failWithPtrUnderflow(sema: *Sema, block: *Block, src: LazySrcLoc) CompileError {
+    return sema.failWithOwnedErrorMsg(block, msg: {
+        const msg = try sema.errMsg(src, "pointer computation here causes illegal behavior", .{});
+        errdefer msg.destroy(sema.gpa);
+        try sema.errNote(src, msg, "resulting pointer exceeds bounds of containing value which may trigger overflow", .{});
+        break :msg msg;
+    });
+}
+
 /// We don't return a pointer to the new error note because the pointer
 /// becomes invalid when you add another one.
 pub fn errNote(
@@ -6740,6 +6749,10 @@ fn analyzeCall(
 
     // These values are undefined if `func_val == null`.
     const fn_nav: InternPool.Nav, const fn_zir: Zir, const fn_tracked_inst: InternPool.TrackedInst.Index, const fn_zir_inst: Zir.Inst.Index, const fn_zir_info: Zir.FnInfo = if (func_val) |f| b: {
+        // A function value can reach us through a comptime parameter rather than a
+        // declaration lookup. Resolve its owner before reading the body tracking.
+        try sema.ensureNavResolved(block, func_src, ip.indexToKey(f.toIntern()).func.owner_nav, .fully);
+
         const info = ip.indexToKey(f.toIntern()).func;
         const nav = ip.getNav(info.owner_nav);
         const resolved_func_inst = info.zir_body_inst.resolveFull(ip) orelse {
@@ -9721,13 +9734,6 @@ fn zirElemPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.lhs);
     const uncoerced_elem_index = sema.resolveInst(extra.rhs);
-    if (try sema.resolveDefinedValue(block, src, array_ptr)) |array_ptr_val| {
-        const array_ptr_ty = sema.typeOf(array_ptr);
-        if (try sema.pointerDeref(block, src, array_ptr_val, array_ptr_ty)) |array_val| {
-            const array: Air.Inst.Ref = .fromValue(array_val);
-            return elemVal(sema, block, src, array, uncoerced_elem_index, elem_index_src, true);
-        }
-    }
     const elem_index = try sema.coerce(block, .usize, uncoerced_elem_index, elem_index_src);
     const elem_ptr = try elemPtr(sema, block, src, array_ptr, elem_index, sema.typeOf(uncoerced_elem_index), elem_index_src, false, true);
     return analyzeLoad(sema, block, src, elem_ptr, elem_index_src);
@@ -9931,16 +9937,10 @@ fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
     const non_err_case = zir_switch.non_err_case.?;
 
     var non_err_block: Block = child_block.makeSubBlock();
-    non_err_block.runtime_loop = null;
-    non_err_block.runtime_cond = operand_src;
-    non_err_block.runtime_index.increment();
     non_err_block.need_debug_scope = null;
     defer non_err_block.instructions.deinit(gpa);
 
     var switch_block: Block = child_block.makeSubBlock();
-    switch_block.runtime_loop = null;
-    switch_block.runtime_cond = operand_src;
-    switch_block.runtime_index.increment();
     switch_block.need_debug_scope = null;
     defer switch_block.instructions.deinit(gpa);
 
@@ -9968,6 +9968,15 @@ fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
             try sema.analyzePtrIsNonErr(block, operand_src, eu_maybe_ptr)
         else
             try sema.analyzeIsNonErr(block, operand_src, eu_maybe_ptr);
+
+        if (non_err_cond != .bool_true and non_err_cond != .bool_false) {
+            non_err_block.runtime_loop = null;
+            non_err_block.runtime_cond = operand_src;
+            non_err_block.runtime_index.increment();
+            switch_block.runtime_loop = null;
+            switch_block.runtime_cond = operand_src;
+            switch_block.runtime_index.increment();
+        }
 
         const non_err_hint: std.lang.BranchHint = hint: {
             // don't analyze the non-error body if it's unreachable
@@ -13403,6 +13412,7 @@ fn analyzeTupleCat(
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
     const comp = zcu.comp;
     const gpa = comp.gpa;
     const io = comp.io;
@@ -13426,48 +13436,41 @@ fn analyzeTupleCat(
     }
     const final_len = try sema.usizeCast(block, src, dest_fields);
 
-    const types = try sema.arena.alloc(InternPool.Index, final_len);
-    const values = try sema.arena.alloc(InternPool.Index, final_len);
+    const tuple_ty: Type = t: {
+        const types = try sema.arena.alloc(InternPool.Index, final_len);
+        const default_values = try sema.arena.alloc(InternPool.Index, final_len);
 
-    const opt_runtime_src = rs: {
-        var runtime_src: ?LazySrcLoc = null;
-        var i: u32 = 0;
-        while (i < lhs_len) : (i += 1) {
-            types[i] = lhs_ty.fieldType(i, zcu).toIntern();
-            const operand_src = block.src(.{ .array_cat_lhs = .{
-                .array_cat_offset = src_node,
-                .elem_index = i,
-            } });
-            if (lhs_ty.structFieldDefaultValue(i, zcu)) |default_val| {
-                values[i] = default_val.toIntern();
-            } else {
-                runtime_src = operand_src;
-                values[i] = .none;
-            }
-        }
-        i = 0;
-        while (i < rhs_len) : (i += 1) {
-            types[i + lhs_len] = rhs_ty.fieldType(i, zcu).toIntern();
-            const operand_src = block.src(.{ .array_cat_rhs = .{
-                .array_cat_offset = src_node,
-                .elem_index = i,
-            } });
-            if (rhs_ty.structFieldDefaultValue(i, zcu)) |default_val| {
-                values[i + lhs_len] = default_val.toIntern();
-            } else {
-                runtime_src = operand_src;
-                values[i + lhs_len] = .none;
-            }
-        }
-        break :rs runtime_src;
+        const lhs_tuple = ip.indexToKey(lhs_ty.toIntern()).tuple_type;
+        const rhs_tuple = ip.indexToKey(rhs_ty.toIntern()).tuple_type;
+
+        const lhs_types = lhs_tuple.types.get(ip);
+        const rhs_types = rhs_tuple.types.get(ip);
+
+        const lhs_default_values = lhs_tuple.values.get(ip);
+        const rhs_default_values = rhs_tuple.values.get(ip);
+
+        @memcpy(types[0..lhs_types.len], lhs_types);
+        @memcpy(types[lhs_types.len..], rhs_types);
+
+        @memcpy(default_values[0..lhs_default_values.len], lhs_default_values);
+        @memcpy(default_values[lhs_default_values.len..], rhs_default_values);
+
+        break :t .fromInterned(try zcu.intern_pool.getTupleType(gpa, io, pt.tid, .{
+            .types = types,
+            .values = default_values,
+        }));
     };
 
-    const tuple_ty: Type = .fromInterned(try zcu.intern_pool.getTupleType(gpa, io, pt.tid, .{
-        .types = types,
-        .values = values,
-    }));
+    const runtime_src = rs: {
+        const lhs_value = sema.resolveValue(lhs) orelse
+            break :rs block.src(.{ .node_offset_bin_lhs = src_node });
+        const rhs_value = sema.resolveValue(rhs) orelse
+            break :rs block.src(.{ .node_offset_bin_rhs = src_node });
 
-    const runtime_src = opt_runtime_src orelse {
+        const values = try sema.arena.alloc(InternPool.Index, final_len);
+        for (0..lhs_len) |i| values[i] = (try lhs_value.elemValue(pt, i)).toIntern();
+        for (0..rhs_len) |i| values[lhs_len + i] = (try rhs_value.elemValue(pt, i)).toIntern();
+
         const tuple_val = try pt.aggregateValue(tuple_ty, values);
         return Air.internedToRef(tuple_val.toIntern());
     };
@@ -15106,12 +15109,14 @@ fn analyzeArithmetic(
                 }
 
                 try sema.ensureLayoutResolved(lhs_elem_ty, src, .ptr_offset);
-                const elem_size = lhs_elem_ty.abiSize(zcu);
-                if (elem_size == 0) {
+
+                if (!lhs_elem_ty.hasRuntimeBits(zcu)) {
                     return sema.fail(block, src, "pointer subtraction requires element type '{f}' to have runtime bits", .{
                         lhs_elem_ty.fmt(zcu),
                     });
                 }
+                const elem_size = lhs_elem_ty.abiSize(zcu);
+                assert(elem_size != 0);
 
                 const runtime_src = runtime_src: {
                     if (sema.resolveValue(lhs)) |lhs_value| {
@@ -15145,8 +15150,11 @@ fn analyzeArithmetic(
                 try sema.checkLogicalPtrOperation(block, src, rhs_ty);
                 const lhs_int = try block.addTyOp(.int_from_ptr, .usize, lhs);
                 const rhs_int = try block.addTyOp(.int_from_ptr, .usize, rhs);
-                const address = try block.addBinOp(.sub_wrap, lhs_int, rhs_int);
-                return try block.addBinOp(.div_exact, address, try pt.intRef(.usize, elem_size));
+                const diff = if (block.wantSafety() and want_safety) diff: {
+                    try sema.preparePanicId(src, .integer_overflow);
+                    break :diff try block.addBinOp(.sub_safe, lhs_int, rhs_int);
+                } else try block.addBinOp(.sub, lhs_int, rhs_int);
+                return try block.addBinOp(.div_exact, diff, try pt.intRef(.usize, elem_size));
             }
         } else {
             switch (lhs_ty.ptrSize(zcu)) {
@@ -15305,8 +15313,11 @@ fn analyzePtrArithmetic(
 
         if (index == 0) return ptr;
         if (air_tag == .ptr_sub) {
-            const elem_size = elem_ty.abiSize(zcu);
-            return .fromValue(try sema.ptrSubtract(block, op_src, ptr_val, index * elem_size, new_ptr_ty));
+            const result = ptr_val.ptrSubtractElems(index, new_ptr_ty, pt) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.PointerUnderflow => return sema.failWithPtrUnderflow(block, op_src),
+            };
+            return .fromValue(result);
         } else {
             return .fromValue(try pt.getCoerced(try ptr_val.ptrElem(index, pt), new_ptr_ty));
         }
@@ -15940,8 +15951,14 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     const src = block.nodeOffset(src_node);
 
     const capture_ty = switch (captures.get(ip)[extended.small].unwrap()) {
-        .@"comptime" => |index| return Air.internedToRef(index),
-        .runtime => |index| index,
+        .@"comptime" => |index| {
+            try sema.declareValueLayoutDependencies(index, src);
+            return Air.internedToRef(index);
+        },
+        .runtime => |index| ty: {
+            try sema.declareValueLayoutDependencies(index, src);
+            break :ty index;
+        },
         .nav_val => |nav| return sema.analyzeNavVal(block, src, nav),
         .nav_ref => |nav| return sema.analyzeNavRef(block, src, nav),
     };
@@ -20393,6 +20410,7 @@ fn zirReifyStruct(
         const field_default: InternPool.Index = d: {
             const ptr_val = field_attr_default_value_ptr.optionalValue(zcu) orelse break :d .none;
             const field_ty = (try field_types_arr.elemValue(pt, field_idx)).toType();
+            try sema.ensureLayoutResolved(field_ty, field_attrs_src, .ptr_access);
             const ptr_ty = try pt.singleConstPtrType(field_ty);
             const deref_val = try sema.pointerDeref(block, field_attrs_src, ptr_val, ptr_ty) orelse return sema.failWithNeededComptime(
                 block,
@@ -24221,14 +24239,7 @@ fn ptrSubtract(sema: *Sema, block: *Block, src: LazySrcLoc, ptr_val: Value, byte
         .ptr => |ptr| ptr,
         else => unreachable,
     };
-    if (ptr.byte_offset < byte_subtract) {
-        return sema.failWithOwnedErrorMsg(block, msg: {
-            const msg = try sema.errMsg(src, "pointer computation here causes illegal behavior", .{});
-            errdefer msg.destroy(sema.gpa);
-            try sema.errNote(src, msg, "resulting pointer exceeds bounds of containing value which may trigger overflow", .{});
-            break :msg msg;
-        });
-    }
+    if (ptr.byte_offset < byte_subtract) return sema.failWithPtrUnderflow(block, src);
     return Value.fromInterned(try pt.intern(.{ .ptr = .{
         .ty = new_ty.toIntern(),
         .base_addr = ptr.base_addr,
@@ -26299,11 +26310,17 @@ fn fieldPtrLoad(
         return fieldVal(sema, block, src, object, field_name, field_name_src);
     }
 
-    if (try sema.resolveDefinedValue(block, src, object_ptr)) |object_ptr_val| {
-        if (try sema.pointerDeref(block, src, object_ptr_val, object_ptr_ty)) |object_val| {
-            const object: Air.Inst.Ref = .fromValue(object_val);
-            return fieldVal(sema, block, src, object, field_name, field_name_src);
-        }
+    // Make sure 'T.func' does not construct a pointer to 'func'.
+    //
+    // However, 'array.len'/'vector.len' should not require the entire array/vector to be loaded.
+    switch (pointee_ty.zigTypeTag(zcu)) {
+        .array, .vector => {},
+        else => if (try sema.resolveDefinedValue(block, src, object_ptr)) |object_ptr_val| {
+            if (try sema.pointerDeref(block, src, object_ptr_val, object_ptr_ty)) |object_val| {
+                const object: Air.Inst.Ref = .fromValue(object_val);
+                return fieldVal(sema, block, src, object, field_name, field_name_src);
+            }
+        },
     }
     const field_ptr = try sema.fieldPtr(block, src, object_ptr, field_name, field_name_src, false);
     return analyzeLoad(sema, block, src, field_ptr, field_name_src);
@@ -31054,6 +31071,15 @@ fn analyzeNavRefInner(sema: *Sema, block: *Block, src: LazySrcLoc, orig_nav_inde
 
     const nav_resolved = ip.getNav(nav_index).resolved.?;
 
+    if (!is_ref or ip.zigTypeTag(nav_resolved.type) == .@"fn") {
+        // A function with a comptime-only type is not referenced, and has no address.
+        try sema.declareValueLayoutDependencies(nav_resolved.value, src);
+    } else if (zcu.comp.config.incremental) {
+        // Whether the type has runtime bits decides how the pointer is lowered.
+        try sema.ensureLayoutResolved(.fromInterned(nav_resolved.type), src, .constant);
+        try sema.declareValueLayoutDependencies(nav_resolved.type, src);
+    }
+
     const is_runtime: bool = runtime: {
         if (nav_resolved.@"threadlocal") break :runtime true;
         if (nav_resolved.value == .none) {
@@ -31709,7 +31735,7 @@ fn analyzeSlice(
             if (!end_is_len) {
                 const end = if (by_length) end: {
                     const len = try sema.coerce(block, .usize, uncasted_end_opt, end_src);
-                    const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, false);
+                    const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, true);
                     break :end try sema.coerce(block, .usize, uncasted_end, end_src);
                 } else try sema.coerce(block, .usize, uncasted_end_opt, end_src);
                 if (try sema.resolveDefinedValue(block, end_src, end)) |end_val| {
@@ -31750,7 +31776,7 @@ fn analyzeSlice(
             if (!end_is_len) {
                 const end = if (by_length) end: {
                     const len = try sema.coerce(block, .usize, uncasted_end_opt, end_src);
-                    const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, false);
+                    const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, true);
                     break :end try sema.coerce(block, .usize, uncasted_end, end_src);
                 } else try sema.coerce(block, .usize, uncasted_end_opt, end_src);
                 if (try sema.resolveDefinedValue(block, end_src, end)) |end_val| {
@@ -31796,7 +31822,7 @@ fn analyzeSlice(
         if (!end_is_len) {
             if (by_length) {
                 const len = try sema.coerce(block, .usize, uncasted_end_opt, end_src);
-                const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, false);
+                const uncasted_end = try sema.analyzeArithmetic(block, .add, start, len, src, start_src, end_src, true);
                 break :e try sema.coerce(block, .usize, uncasted_end, end_src);
             } else break :e try sema.coerce(block, .usize, uncasted_end_opt, end_src);
         }
@@ -35028,6 +35054,7 @@ const ComptimeStoreResult = @import("Sema/comptime_ptr_access.zig").ComptimeStor
 pub const type_resolution = @import("Sema/type_resolution.zig");
 pub const ensureLayoutResolved = type_resolution.ensureLayoutResolved;
 pub const ensureStructDefaultsResolved = type_resolution.ensureStructDefaultsResolved;
+pub const declareValueLayoutDependencies = type_resolution.declareValueLayoutDependencies;
 
 pub fn getStdLangType(sema: *Sema, src: LazySrcLoc, decl: Zcu.StdLangDecl) SemaError!Type {
     assert(decl.kind() == .type);

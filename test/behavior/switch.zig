@@ -1862,3 +1862,181 @@ test "dense switch with values live across the prongs" {
             S.reference(selector, 0x1234_5678_9abc, 77, 0xdead_beef, 0x4321));
     }
 }
+
+test "dense switch else prong" {
+    const S = struct {
+        const E = enum {
+            e1,
+            e7,
+            e9,
+            e11,
+            e13,
+        };
+
+        const R = struct {
+            odd: bool,
+            slices: [11][]const u32,
+        };
+
+        noinline fn make(e: E, x: []const u32) R {
+            const s0 = x[0..1];
+            const s1 = x[0..1];
+            const s2 = x[0..1];
+            const s3 = x[0..1];
+            const s4 = x[0..1];
+            const s5 = x[0..1];
+            const s6 = x[0..1];
+            const s7 = x[0..1];
+            const s8 = x[0..1];
+            const s9 = x[0..1];
+            const s10 = x[0..1];
+            return .{
+                .odd = switch (e) {
+                    .e7, .e9, .e11, .e13 => true,
+                    else => false,
+                },
+                .slices = .{ s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10 },
+            };
+        }
+    };
+
+    const x: [1]u32 = undefined;
+    _ = S.make(.e1, &x);
+}
+
+test "dense switch" {
+    if (builtin.zig_backend == .stage2_aarch64) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_arm) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_sparc64) return error.SkipZigTest;
+    if (builtin.cpu.arch.isSpirv()) return error.SkipZigTest;
+    if (builtin.zig_backend == .stage2_riscv64) return error.SkipZigTest;
+
+    const S = struct {
+        fn unsigned(comptime T: type, x: T) u8 {
+            return switch (x) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                else => 4,
+            };
+        }
+
+        fn signed(comptime T: type, x: T) u8 {
+            return switch (x) {
+                -2 => 0,
+                -1 => 1,
+                0 => 2,
+                1 => 3,
+                else => 4,
+            };
+        }
+
+        fn doTheTest() !void {
+            try expect(unsigned(u32, 0) == 0);
+            try expect(unsigned(u32, 1) == 1);
+            try expect(unsigned(u32, 2) == 2);
+            try expect(unsigned(u32, 3) == 3);
+            try expect(unsigned(u32, maxInt(u32)) == 4);
+            try expect(unsigned(u32, (1 << 16) + 1) == 4);
+
+            try expect(signed(i32, -2) == 0);
+            try expect(signed(i32, -1) == 1);
+            try expect(signed(i32, 0) == 2);
+            try expect(signed(i32, 1) == 3);
+            try expect(signed(i32, minInt(i32)) == 4);
+            try expect(signed(i32, -(1 << 16) - 2) == 4);
+            try expect(signed(i32, (1 << 16) + 1) == 4);
+
+            try expect(unsigned(u64, 0) == 0);
+            try expect(unsigned(u64, 1) == 1);
+            try expect(unsigned(u64, 2) == 2);
+            try expect(unsigned(u64, 3) == 3);
+            try expect(unsigned(u64, maxInt(u64)) == 4);
+            try expect(unsigned(u64, (1 << 32) + 1) == 4);
+
+            try expect(signed(i64, -2) == 0);
+            try expect(signed(i64, -1) == 1);
+            try expect(signed(i64, 0) == 2);
+            try expect(signed(i64, 1) == 3);
+            try expect(signed(i64, minInt(i64)) == 4);
+            try expect(signed(i64, -(1 << 32) - 2) == 4);
+            try expect(signed(i64, (1 << 32) + 1) == 4);
+
+            inline for (.{ u65, u129 }) |T| {
+                try expect(unsigned(T, 0) == 0);
+                try expect(unsigned(T, 1) == 1);
+                try expect(unsigned(T, 2) == 2);
+                try expect(unsigned(T, 3) == 3);
+                try expect(unsigned(T, 4) == 4);
+                try expect(unsigned(T, maxInt(T)) == 4);
+                try expect(unsigned(T, (1 << 64) + 1) == 4);
+            }
+
+            inline for (.{ i65, i129 }) |T| {
+                try expect(signed(T, -2) == 0);
+                try expect(signed(T, -1) == 1);
+                try expect(signed(T, 0) == 2);
+                try expect(signed(T, 1) == 3);
+                try expect(signed(T, 2) == 4);
+                try expect(signed(T, minInt(T)) == 4);
+                try expect(signed(T, -(1 << 63) - 2) == 4);
+                try expect(signed(T, (1 << 63) + 1) == 4);
+            }
+
+            try expect(unsigned(u128, 0) == 0);
+            try expect(unsigned(u128, 1) == 1);
+            try expect(unsigned(u128, 2) == 2);
+            try expect(unsigned(u128, 3) == 3);
+            try expect(unsigned(u128, maxInt(u128)) == 4);
+            try expect(unsigned(u128, (1 << 64) + 1) == 4);
+
+            try expect(signed(i128, -2) == 0);
+            try expect(signed(i128, -1) == 1);
+            try expect(signed(i128, 0) == 2);
+            try expect(signed(i128, 1) == 3);
+            try expect(signed(i128, minInt(i128)) == 4);
+            try expect(signed(i128, -(1 << 64) - 2) == 4);
+            try expect(signed(i128, (1 << 64) + 1) == 4);
+
+            try expect(unsigned(u999, 0) == 0);
+            try expect(unsigned(u999, 1) == 1);
+            try expect(unsigned(u999, 2) == 2);
+            try expect(unsigned(u999, 3) == 3);
+            try expect(unsigned(u999, maxInt(u999)) == 4);
+            try expect(unsigned(u999, (1 << 499) + 1) == 4);
+
+            try expect(signed(i999, -2) == 0);
+            try expect(signed(i999, -1) == 1);
+            try expect(signed(i999, 0) == 2);
+            try expect(signed(i999, 1) == 3);
+            try expect(signed(i999, minInt(i999)) == 4);
+            try expect(signed(i999, -(1 << 499) - 2) == 4);
+            try expect(signed(i999, (1 << 499) + 1) == 4);
+        }
+    };
+
+    try S.doTheTest();
+    try comptime S.doTheTest();
+}
+
+test "dense switch on 8-bit mod result with else" {
+    if (builtin.cpu.arch.isSpirv() and builtin.zig_backend == .stage2_llvm) return error.SkipZigTest;
+
+    const S = struct {
+        noinline fn f(x: u8) u32 {
+            return switch (x % 6) {
+                0 => 10,
+                1 => 20,
+                2 => 30,
+                3 => 40,
+                4 => 50,
+                else => 60,
+            };
+        }
+    };
+
+    for (0..256) |x| {
+        try expectEqual(@as(u32, @intCast((x % 6 + 1) * 10)), S.f(@intCast(x)));
+    }
+}

@@ -874,8 +874,8 @@ fn eqlBytes(a: []const u8, b: []const u8) bool {
             return x == 0;
         }
         var x: u32 = 0;
-        for ([_]usize{ 0, a.len - 4, (a.len / 8) * 4, a.len - 4 - ((a.len / 8) * 4) }) |n| {
-            x |= @as(u32, @bitCast(a[n..][0..4].*)) ^ @as(u32, @bitCast(b[n..][0..4].*));
+        inline for ([_]usize{ 0, a.len - 4, (a.len / 8) * 4, a.len - 4 - ((a.len / 8) * 4) }) |n| {
+            x |= @as(*align(1) const u32, @ptrCast(a[n..][0..4])).* ^ @as(*align(1) const u32, @ptrCast(b[n..][0..4])).*;
         }
         return x == 0;
     }
@@ -1222,11 +1222,9 @@ pub const indexOfSentinel = findSentinel;
 /// Returns the index of the sentinel value in a sentinel-terminated pointer.
 /// Linear search through memory until the sentinel is found.
 pub fn findSentinel(comptime T: type, comptime sentinel: T, p: [*:sentinel]const T) usize {
-    var i: usize = 0;
-    while (p[i] != sentinel) {
-        i += 1;
-    }
-    return i;
+    var r = p;
+    while (r[0] != sentinel) : (r += 1) {}
+    return r - p;
 }
 
 test "findSentinel vector paths" {
@@ -1528,7 +1526,7 @@ pub fn findLastLinear(comptime T: type, haystack: []const T, needle: []const T) 
     if (needle.len > haystack.len) return null;
     var i: usize = haystack.len - needle.len;
     while (true) : (i -= 1) {
-        if (mem.eql(T, haystack[i..][0..needle.len], needle)) return i;
+        if (mayStartWith(T, haystack[i..], needle) and mem.eql(T, haystack[i..][0..needle.len], needle)) return i;
         if (i == 0) return null;
     }
 }
@@ -1542,9 +1540,39 @@ pub fn findPosLinear(comptime T: type, haystack: []const T, start_index: usize, 
     var i: usize = start_index;
     const end = haystack.len - needle.len;
     while (i <= end) : (i += 1) {
-        if (eql(T, haystack[i..][0..needle.len], needle)) return i;
+        if (mayStartWith(T, haystack[i..], needle) and eql(T, haystack[i..][0..needle.len], needle)) return i;
     }
     return null;
+}
+
+/// Compares the first element, which rules out most places of a search without a call of `eql`.
+/// `haystack` has at least the length of `needle`.
+inline fn mayStartWith(comptime T: type, haystack: []const T, needle: []const T) bool {
+    return switch (@typeInfo(T)) {
+        .array, .@"struct" => true,
+        else => needle.len == 0 or haystack[0] == needle[0],
+    };
+}
+
+test "linear search with elements of every kind" {
+    const S = struct { a: u8, b: u32 };
+    const nan = std.math.nan(f32);
+    inline for (.{
+        .{ u8, [_]u8{ 1, 2, 1, 2, 3, 1 }, [_]u8{ 1, 2 }, 0, 2 },
+        .{ bool, [_]bool{ false, true, true, false }, [_]bool{true}, 1, 2 },
+        .{ f32, [_]f32{ 0.0, 1, -0.0, 1, 2 }, [_]f32{ -0.0, 1 }, 0, 2 },
+        .{ f32, [_]f32{ nan, 1 }, [_]f32{nan}, null, null },
+        .{ [2]u8, [_][2]u8{ .{ 1, 2 }, .{ 1, 3 }, .{ 1, 2 } }, [_][2]u8{.{ 1, 2 }}, 0, 2 },
+        .{ S, [_]S{ .{ .a = 1, .b = 2 }, .{ .a = 1, .b = 3 } }, [_]S{.{ .a = 1, .b = 3 }}, 1, 1 },
+    }) |case| {
+        const T, const haystack, const needle, const first, const last = case;
+        try testing.expectEqual(first, findPosLinear(T, &haystack, 0, &needle));
+        try testing.expectEqual(last, findLastLinear(T, &haystack, &needle));
+        try testing.expectEqual(0, findPosLinear(T, &haystack, 0, &.{}));
+        try testing.expectEqual(haystack.len, findLastLinear(T, &haystack, &.{}));
+        try testing.expectEqual(null, findPosLinear(T, needle[0..0], 0, &needle));
+        try testing.expectEqual(null, findLastLinear(T, needle[0..0], &needle));
+    }
 }
 
 test findPosLinear {
@@ -3963,16 +3991,30 @@ pub fn swap(comptime T: type, noalias a: *T, noalias b: *T) void {
         const tmp = a.*;
         a.* = b.*;
         b.* = tmp;
-    } else {
-        // Swapping in streaming nature from start to end instead of swapping
-        // everything in one step allows easier optimizations and less stack usage.
-        const a_bytes: []align(@alignOf(T)) u8 = @ptrCast(a);
-        const b_bytes: []align(@alignOf(T)) u8 = @ptrCast(b);
-        for (a_bytes, b_bytes) |*ab, *bb| {
+
+        return;
+    }
+
+    const a_bytes = asBytes(a);
+    const b_bytes = asBytes(b);
+
+    comptime var copy_size = if (math.isPowerOfTwo(@sizeOf(usize))) @sizeOf(usize) else 1;
+    comptime var remaining = @sizeOf(T);
+    inline while (remaining > 0) {
+        const n = remaining / copy_size;
+        const Chunk = *align(@min(@alignOf(T), copy_size)) [copy_size]u8;
+        for (0..n) |i| {
+            const at = @sizeOf(T) - remaining + i * copy_size;
+            const ab: Chunk = @alignCast(a_bytes[at..][0..copy_size]);
+            const bb: Chunk = @alignCast(b_bytes[at..][0..copy_size]);
+
             const tmp = ab.*;
             ab.* = bb.*;
             bb.* = tmp;
         }
+
+        remaining -= n * copy_size;
+        copy_size /= 2;
     }
 }
 

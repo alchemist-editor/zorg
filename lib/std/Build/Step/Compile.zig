@@ -202,6 +202,12 @@ use_llvm: ?bool,
 use_lld: ?bool,
 use_new_linker: ?bool,
 
+/// Corresponds to the `-fauto-inline` / `-fno-auto-inline` CLI flags. In debug builds made with a
+/// self-hosted backend, inlining tiny functions makes the program faster, and `false` keeps every
+/// function call for a debugger. The default is `true` for the self-hosted x86_64 backend, except
+/// in incremental compilation or with the new linker.
+auto_inline: ?bool = null,
+
 /// Corresponds to the `-fallow-so-scripts` / `-fno-allow-so-scripts` CLI
 /// flags, overriding the global user setting provided to the `zig build`
 /// command.

@@ -15,6 +15,8 @@ prev_di_pc: usize,
 code_offset_mapping: std.ArrayList(u32),
 relocs: std.ArrayList(Reloc),
 table_relocs: std.ArrayList(TableReloc),
+/// The loops of `Mir.loop_heads` that are still to come.
+loop_heads: []const Mir.Inst.Index,
 
 pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
     EmitFail,
@@ -23,12 +25,17 @@ pub const Error = Lower.Error || codegen.Error || std.Io.Writer.Error || error{
 pub fn emitMir(emit: *Emit) Error!void {
     const comp = emit.bin_file.comp;
     const gpa = comp.gpa;
-    try emit.code_offset_mapping.resize(gpa, emit.lower.mir.instructions.len);
+    const inst_count = emit.lower.mir.instructions.len;
+    try emit.code_offset_mapping.resize(gpa, inst_count + 1);
     emit.relocs.clearRetainingCapacity();
     emit.table_relocs.clearRetainingCapacity();
     var local_index: usize = 0;
-    for (0..emit.lower.mir.instructions.len) |mir_i| {
+    for (0..inst_count) |mir_i| {
         const mir_index: Mir.Inst.Index = @intCast(mir_i);
+        if (emit.loop_heads.len > 0 and emit.loop_heads[0] == mir_index) {
+            emit.loop_heads = emit.loop_heads[1..];
+            try emit.alignLoop();
+        }
         emit.code_offset_mapping.items[mir_index] = @intCast(emit.w.end);
         const lowered = try emit.lower.lowerMir(mir_index);
         var lowered_relocs = lowered.relocs;
@@ -285,6 +292,8 @@ pub fn emitMir(emit: *Emit) Error!void {
                 },
                 .branch, .tls => unreachable,
                 .tlv => |target| {
+                    // These are the only instructions which write registers that MIR does not name.
+                    // `Slots.usesThreadLocal` and `SlotCheck.isThreadLocal` know about them.
                     if (emit.bin_file.cast(.elf) != null or emit.bin_file.cast(.elf2) != null) {
                         // TODO handle extern TLS vars, i.e., emit GD model
                         if (emit.pic) switch (lowered_inst.encoding.mnemonic) {
@@ -448,7 +457,9 @@ pub fn emitMir(emit: *Emit) Error!void {
                     continue :lowered_inst;
                 },
             };
+            const relocs_len = emit.relocs.items.len;
             try emit.encodeInst(lowered_inst, reloc_info);
+            if (emit.relocs.items.len > relocs_len) emit.shortenJump(mir_index);
         }
         assert(lowered_relocs.len == 0);
 
@@ -569,6 +580,11 @@ pub fn emitMir(emit: *Emit) Error!void {
                                 loc_buf[0] = .{ .constu = mir_inst.data.i64 };
                                 break :stack_value &loc_buf[0];
                             } },
+                            // The variable is the register itself.
+                            .pseudo_dbg_arg_ro, .pseudo_dbg_var_ro => {
+                                assert(mir_inst.data.ro.off == 0);
+                                break :loc .{ .reg = mir_inst.data.ro.reg.dwarfNum() };
+                            },
                             .pseudo_dbg_arg_fa, .pseudo_dbg_var_fa => {
                                 const reg_off = emit.lower.mir.resolveFrameAddr(mir_inst.data.fa);
                                 break :loc .{ .plus = .{
@@ -671,6 +687,9 @@ pub fn emitMir(emit: *Emit) Error!void {
             }
         }
     }
+    // A label can follow the last MIR instruction, including a branch to an
+    // unreachable block that emits no instructions.
+    emit.code_offset_mapping.items[inst_count] = @intCast(emit.w.end);
     for (emit.relocs.items) |reloc| {
         const target = emit.code_offset_mapping.items[reloc.target];
         const disp = @as(i64, @intCast(target)) - @as(i64, @intCast(reloc.inst_offset + reloc.inst_length)) + reloc.target_offset;
@@ -949,6 +968,55 @@ fn encodeInst(emit: *Emit, lowered_inst: Instruction, reloc_info: []const RelocI
     };
 }
 
+fn alignLoop(emit: *Emit) std.Io.Writer.Error!void {
+    // One long instruction takes less time than many short ones.
+    const nops: [9][]const u8 = .{
+        "\x90",
+        "\x66\x90",
+        "\x0f\x1f\x00",
+        "\x0f\x1f\x40\x00",
+        "\x0f\x1f\x44\x00\x00",
+        "\x66\x0f\x1f\x44\x00\x00",
+        "\x0f\x1f\x80\x00\x00\x00\x00",
+        "\x0f\x1f\x84\x00\x00\x00\x00\x00",
+        "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    };
+    var padding: usize = @intCast(LoopHeads.alignment.forward(emit.w.end) - emit.w.end);
+    while (padding > 0) {
+        const nop = nops[@min(padding, nops.len) - 1];
+        try emit.w.writeAll(nop);
+        padding -= nop.len;
+    }
+}
+
+/// Encodes the jump that was just emitted for `mir_index` with a one byte offset if that is sure to
+/// reach its target.
+fn shortenJump(emit: *Emit, mir_index: Mir.Inst.Index) void {
+    const reloc = &emit.relocs.items[emit.relocs.items.len - 1];
+    const inst_bytes = emit.w.buffered()[reloc.inst_offset..];
+    const short_opcode = switch (inst_bytes[0]) {
+        0xe9 => 0xeb,
+        0x0f => if (inst_bytes[1] & 0xf0 == 0x80) inst_bytes[1] - 0x10 else return,
+        else => return,
+    };
+    const short_length = 2;
+    if (reloc.target > mir_index) {
+        var distance = JumpDistance.max(&emit.lower.mir, mir_index, reloc.target);
+        for (emit.loop_heads) |head| {
+            if (head > reloc.target or distance > std.math.maxInt(i8)) break;
+            distance += LoopHeads.max_padding;
+        }
+        if (distance > std.math.maxInt(i8)) return;
+    } else if (reloc.inst_offset + short_length - emit.code_offset_mapping.items[reloc.target] >
+        -std.math.minInt(i8)) return;
+    assert(reloc.target_offset == 0);
+    inst_bytes[0] = short_opcode;
+    emit.w.undo(inst_bytes.len - short_length);
+    reloc.inst_length = short_length;
+    reloc.source_offset = 1;
+    reloc.source_length = 1;
+}
+
 fn fail(emit: *Emit, comptime format: []const u8, args: anytype) Error {
     return switch (emit.lower.fail(format, args)) {
         error.LowerFail => error.EmitFail,
@@ -1009,7 +1077,9 @@ const encoder = @import("encoder.zig");
 const Instruction = encoder.Instruction;
 const InternPool = @import("../../InternPool.zig");
 const link = @import("../../link.zig");
+const JumpDistance = @import("JumpDistance.zig");
 const log = std.log.scoped(.emit);
+const LoopHeads = @import("LoopHeads.zig");
 const Lower = @import("Lower.zig");
 const Mir = @import("Mir.zig");
 const std = @import("std");

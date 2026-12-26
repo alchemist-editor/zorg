@@ -12,32 +12,111 @@
 
 pub const Error = Allocator.Error;
 
-/// The threshold of `Mode` in optimized builds, unless `--debug-auto-inline` overrides it.
+/// The threshold of `Mode` unless `--debug-auto-inline` overrides it.
 pub const default_threshold = 12;
+/// The same for `-Osafe` and `-Ofast`, except on aarch64. A higher value gains less than it adds to compile time.
+pub const optimized_threshold = 18;
+/// The same for callees without loops and calls in `Mode.optimized`. Such a callee gains the most
+/// from inlining, because without a call the caller can keep its values in registers.
+pub const optimized_leaf_threshold = 30;
+/// How many copies of one callee `optimized_leaf_threshold` may add. The few callees which are called
+/// from hundreds of places would cost more compile time than all others together.
+pub const max_leaf_copies = 64;
 
-/// The `--debug-auto-inline` setting, which overrides whether and how the pass runs. The pass
-/// still only runs for backends that want it (`codegen.wantsInlining`).
+/// The `-f[no-]auto-inline` or `--debug-auto-inline` setting, which overrides whether and how the
+/// pass runs. The pass still only runs for the backends that `Mode.init` lists.
 pub const Override = union(enum) {
+    /// `-fno-auto-inline`
     off,
+    /// `-fauto-inline`: run in Debug even where that is not the default, in `Mode.tiny`. The
+    /// optimized modes run it anyway.
+    every_mode,
     /// Run in this mode in every optimization mode, Debug included.
     on: Mode,
 
     pub fn parse(arg: []const u8) ?Override {
         if (std.mem.eql(u8, arg, "off")) return .off;
         if (std.mem.eql(u8, arg, "all")) return .{ .on = .all };
+        if (std.mem.eql(u8, arg, "tiny")) return .{ .on = .{ .tiny = default_threshold } };
+        if (std.mem.cutPrefix(u8, arg, "tiny:")) |rest| {
+            return .{ .on = .{ .tiny = std.fmt.parseInt(u32, rest, 10) catch return null } };
+        }
         const threshold = std.fmt.parseInt(u32, arg, 10) catch return null;
         return .{ .on = .{ .threshold = threshold } };
     }
+
+    /// The setting changes the generated code, so this is part of the cache hash. What `null` means
+    /// depends on the target, the optimization mode, the backend and the linker, which are in the
+    /// hash themselves, and on the compiler version, which is too.
+    pub fn cacheKey(override: ?Override) u64 {
+        const kind: u32, const threshold: u32 = switch (override orelse return 0) {
+            .off => .{ 1, 0 },
+            .every_mode => .{ 2, 0 },
+            .on => |mode| switch (mode) {
+                .threshold => |threshold| .{ 3, threshold },
+                .tiny => |threshold| .{ 4, threshold },
+                .all => .{ 5, 0 },
+                .optimized => .{ 6, 0 },
+            },
+        };
+        return @as(u64, kind) << 32 | threshold;
+    }
 };
 
-/// How the pass decides which calls to inline. Turning it off is the caller's job.
+/// How the pass decides which calls to inline.
 pub const Mode = union(enum) {
     /// Inline a callee at a call site when its cost is at most this (`loop_factor` times this in
     /// a loop), outside cold code, within the caller's growth budget.
     threshold: u32,
+    /// Like `threshold`, but only callees without loops and calls (see `isLeaf`).
+    tiny: u32,
+    /// Like `threshold` with `optimized_threshold`, but accepts some more costly callees that
+    /// are leaves. See `optimized_leaf_threshold`.
+    optimized,
     /// Inline every call whose callee is eligible, whatever its cost and wherever the call is.
     /// Only callees of cost up to `all_limit` are cached. For testing the pass.
     all,
+
+    /// The mode for the functions of `mod`, or `null` to not run the pass.
+    pub fn init(zcu: *const Zcu, mod: *const Module) ?Mode {
+        const config = &zcu.comp.config;
+        const backend = target_util.zigBackend(&mod.resolved_target.result, config.use_llvm);
+        const debug_default = switch (backend) {
+            // An inlined function has to look like a called one in a debugger and in a stack trace.
+            // `codegen/x86_64/InlineDebug.zig` and `link/Dwarf.zig` see to that. The debug info that the
+            // new linker writes (`link/Dwarf2.zig`) loses the caller of an inlined call in stack traces,
+            // and names wrong lines in incremental compilation.
+            .stage2_x86_64 => !config.use_new_linker and !config.incremental,
+            .stage2_aarch64 => false,
+            // LLVM inlines on its own, and the C backend leaves it to the C compiler.
+            else => return null,
+        };
+        const run_debug = if (zcu.comp.auto_inline) |override| switch (override) {
+            .off => return null,
+            .every_mode => true,
+            .on => |mode| return mode,
+        } else debug_default;
+        return switch (mod.optimize_mode) {
+            .debug => if (run_debug) .{ .tiny = default_threshold } else null,
+            // TODO: raise this for aarch64 as well once `merge` in `codegen/aarch64/Select.zig` is fixed,
+            // which crashes on or miscompiles some inlined calls.
+            .safe, .fast => if (backend == .stage2_aarch64)
+                .{ .threshold = default_threshold }
+            else if (config.incremental)
+                // `Cached.leaf_copies` would depend on the updates before.
+                .{ .threshold = optimized_threshold }
+            else
+                .optimized,
+            .small => .{ .threshold = default_threshold },
+        };
+    }
+
+    /// Whether an inlined call of `func` in the code of `mod` may come from the pass, not from an
+    /// `inline fn`. That includes `@call(.always_inline, ...)`, which looks the same in AIR.
+    pub fn mayInline(zcu: *const Zcu, mod: *const Module, func: InternPool.Index) bool {
+        return init(zcu, mod) != null and
+            zcu.typeToFunc(.fromInterned(zcu.funcInfo(func).ty)).?.cc != .@"inline";
+    }
 
     /// A call site inside a loop accepts callees this many times as costly.
     pub const loop_factor = 3;
@@ -49,13 +128,15 @@ pub const Mode = union(enum) {
     /// The most costly function that a call site may inline.
     pub fn cacheLimit(mode: Mode) u32 {
         return switch (mode) {
-            .threshold => |threshold| threshold *| loop_factor,
+            .threshold, .tiny => |threshold| threshold *| loop_factor,
+            .optimized => @max(optimized_threshold * loop_factor, optimized_leaf_threshold),
             .all => all_limit,
         };
     }
 };
 
-/// A compact copy of the AIR of a function that may be inlined. It is immutable once created.
+/// A compact copy of the AIR of a function that may be inlined. It is immutable once created,
+/// except for `leaf_copies`.
 pub const Cached = struct {
     /// The function this is the AIR of. Never a coerced function.
     func: InternPool.Index,
@@ -74,11 +155,15 @@ pub const Cached = struct {
     disable_intrinsics: bool,
     /// The function has a `.cold` branch hint.
     cold: bool,
+    /// See `isLeaf`.
+    leaf: bool,
     /// The size estimate the heuristic compares with `Mode.threshold`. See `bodyCost`.
     cost: u32,
     /// Changes whenever the AIR changes. Incremental compilation compares it to decide whether
     /// the callers that inlined this function must be analyzed again.
     hash: u64,
+    /// How many calls were inlined only because of `optimized_leaf_threshold`.
+    leaf_copies: u32 = 0,
 
     pub const Param = struct {
         /// The runtime parameter, i.e. the call operand, that the `arg` receives.
@@ -103,6 +188,8 @@ pub const Verdict = union(enum) {
     cached,
     /// More costly than `Mode.cacheLimit`.
     too_costly,
+    /// Has a loop or a call, in `Mode.tiny`.
+    not_leaf,
     /// Not called with the `auto` calling convention, or variadic.
     calling_convention,
     @"noinline",
@@ -129,7 +216,7 @@ pub const Stats = struct {
         uncached: u32 = 0,
         /// Sites in cold code, or calls to a cold function.
         cold: u32 = 0,
-        /// Sites whose limit (`Mode.threshold`, larger in a loop) the callee exceeds.
+        /// Sites that the callee is not small or simple enough for.
         too_costly: u32 = 0,
         /// Sites the caller's growth budget did not allow.
         budget: u32 = 0,
@@ -202,12 +289,14 @@ pub fn cache(
     const stat = if (stats) |s| try s.get(gpa, func) else null;
     const cost = bodyCost(air, air.getMainBody());
     if (stat) |s| s.cost = cost;
+    const leaf = isLeaf(air, air.getMainBody());
     const verdict: Verdict = verdict: {
         if (func_ty.cc != .auto or func_ty.is_var_args) break :verdict .calling_convention;
         if (func_ty.is_noinline or analysis.is_noinline) break :verdict .@"noinline";
         if (Type.fromInterned(func_ty.return_type).isNoReturn(zcu)) break :verdict .noreturn;
         if (isExported(zcu, func)) break :verdict .@"export";
         if (cost > mode.cacheLimit()) break :verdict .too_costly;
+        if (mode == .tiny and !leaf) break :verdict .not_leaf;
         break :verdict .cached;
     };
     if (verdict != .cached) {
@@ -235,6 +324,30 @@ pub fn cache(
         compact.extra.items[@backingInt(Air.ExtraIndex.main_block)] = main_block;
     }
 
+    var ret_ptr_ty: InternPool.Index = .none;
+    var returns = false;
+    for (compact.instructions.items(.tag), compact.instructions.items(.data)) |tag, data| switch (tag) {
+        .ret_ptr => ret_ptr_ty = data.ty.toIntern(),
+        .ret, .ret_load => returns = true,
+        .ret_safe => {
+            if (data.un_op.toInterned()) |operand| {
+                if (ip.isUndef(operand)) {
+                    // A break would lose the safe return's undefined-value initialization.
+                    if (stat) |s| s.verdict = .{ .instruction = .ret_safe };
+                    return null;
+                }
+            }
+            returns = true;
+        },
+        else => {},
+    };
+    // A typed block must have a break even if the callee's declared result
+    // type permits returning but its entire body traps or loops.
+    if (!returns) {
+        if (stat) |s| s.verdict = .noreturn;
+        return null;
+    }
+
     const params = paramsOf(pt, func, &compact) catch |err| switch (err) {
         error.OutOfMemory => |e| return e,
         error.Unsupported => {
@@ -243,11 +356,6 @@ pub fn cache(
         },
     };
     errdefer gpa.free(params);
-
-    var ret_ptr_ty: InternPool.Index = .none;
-    for (compact.instructions.items(.tag), compact.instructions.items(.data)) |tag, data| {
-        if (tag == .ret_ptr) ret_ptr_ty = data.ty.toIntern();
-    }
 
     const cached = try gpa.create(Cached);
     cached.* = .{
@@ -259,6 +367,7 @@ pub fn cache(
         .disable_instrumentation = analysis.disable_instrumentation,
         .disable_intrinsics = analysis.disable_intrinsics,
         .cold = analysis.branch_hint == .cold,
+        .leaf = leaf,
         .cost = cost,
         .hash = hashAir(&compact),
     };
@@ -336,7 +445,7 @@ fn paramsOf(pt: Zcu.PerThread, func: InternPool.Index, compact: *Air) (Error || 
 }
 
 /// The functions that `air` calls directly at a site that `run` in `mode` may inline, each once,
-/// in the order of their first call. In `.threshold` mode that leaves out calls in cold code,
+/// in the order of their first call. Except in `.all` mode that leaves out calls in cold code,
 /// such as safety panics, which also keeps the analysis of a callee ahead of its callers away
 /// from cycles through the panic handler.
 pub fn directCallees(gpa: Allocator, ip: *const InternPool, air: *const Air, mode: Mode) Error![]InternPool.Index {
@@ -348,7 +457,7 @@ pub fn directCallees(gpa: Allocator, ip: *const InternPool, air: *const Air, mod
     for (survey.sites.items) |site| {
         switch (mode) {
             .all => {},
-            .threshold => if (site.cold) continue,
+            .threshold, .tiny, .optimized => if (site.cold) continue,
         }
         try callees.put(gpa, air.instructions.items(.data)[@backingInt(site.inst)].pl_op.operand.toInterned().?, {});
     }
@@ -356,7 +465,7 @@ pub fn directCallees(gpa: Allocator, ip: *const InternPool, air: *const Air, mod
 }
 
 /// Inlines calls in `air`, the AIR of `caller`. Appends each function it inlined to `inlined`,
-/// once.
+/// once. When requested, returns the original AIR for the caller to free or use for codegen.
 pub fn run(
     pt: Zcu.PerThread,
     caller: InternPool.Index,
@@ -365,7 +474,8 @@ pub fn run(
     mode: Mode,
     stats: ?*Stats,
     inlined: *std.ArrayList(InternPool.Index),
-) Error!void {
+    preserve_original: bool,
+) Error!?Air {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
@@ -378,12 +488,12 @@ pub fn run(
     var survey: Survey = .{ .air = air, .ip = ip };
     defer survey.sites.deinit(gpa);
     try survey.body(gpa, air.getMainBody(), .{ .in_loop = false, .cold = false });
-    if (survey.sites.items.len == 0) return;
+    if (survey.sites.items.len == 0) return null;
 
     var budget: u32 = @max(Mode.min_budget, bodyCost(air, air.getMainBody()));
     var chosen: std.ArrayList(struct { Air.Inst.Index, *const Cached }) = .empty;
     defer chosen.deinit(gpa);
-    for (survey.sites.items) |site| {
+    sites: for (survey.sites.items) |site| {
         const callee = air.instructions.items(.data)[@backingInt(site.inst)].pl_op.operand.toInterned().?;
         // Recursion: the caller's own AIR is what is being rewritten.
         if (callee == caller) continue;
@@ -400,15 +510,32 @@ pub fn run(
             if (stat) |s| s.incompatible += 1;
             continue;
         }
+        // Substituting an undefined argument can bypass its materialization
+        // at the call or at a safe return.
+        for (air.unwrapCall(site.inst).args) |arg| {
+            if (arg.toInterned()) |index| {
+                if (ip.isUndef(index)) {
+                    if (stat) |s| s.incompatible += 1;
+                    continue :sites;
+                }
+            }
+        }
         switch (mode) {
             .all => {},
-            .threshold => |threshold| {
+            .threshold, .tiny, .optimized => {
                 if (site.cold or cached.cold) {
                     if (stat) |s| s.cold += 1;
                     continue;
                 }
+                const threshold = switch (mode) {
+                    .threshold, .tiny => |threshold| threshold,
+                    .optimized => optimized_threshold,
+                    .all => unreachable,
+                };
                 const limit = if (site.in_loop) threshold *| Mode.loop_factor else threshold;
-                if (cached.cost > limit) {
+                const costly_leaf = mode == .optimized and cached.cost > limit and cached.leaf and
+                    cached.cost <= optimized_leaf_threshold and cached.leaf_copies < max_leaf_copies;
+                if ((cached.cost > limit and !costly_leaf) or (mode == .tiny and !cached.leaf)) {
                     if (stat) |s| s.too_costly += 1;
                     continue;
                 }
@@ -417,23 +544,34 @@ pub fn run(
                     continue;
                 }
                 budget -= cached.cost;
+                cached.leaf_copies += @intFromBool(costly_leaf);
             },
         }
         if (stat) |s| s.inlined += 1;
         try chosen.append(gpa, .{ site.inst, cached });
     }
-    if (chosen.items.len == 0) return;
+    if (chosen.items.len == 0) return null;
 
+    var original: ?Air = null;
+    errdefer if (original) |*backup| backup.deinit(gpa);
+    if (preserve_original) {
+        var copy = try air.instructions.toMultiArrayList().clone(gpa);
+        errdefer copy.deinit(gpa);
+        const extra = try air.extra.clone(gpa);
+        original = air.*;
+        air.* = .{ .instructions = copy.slice(), .extra = extra };
+    }
     var instructions = air.instructions.toMultiArrayList();
     defer air.instructions = instructions.slice();
     const strip = caller_module.strip;
     for (chosen.items) |choice| {
         const call_inst, const cached = choice;
-        try inlineCall(gpa, zcu, &instructions, &air.extra, call_inst, cached, strip);
+        try inlineCall(gpa, pt, &instructions, &air.extra, call_inst, cached, strip);
         for (inlined.items) |func| {
             if (func == cached.func) break;
         } else try inlined.append(gpa, cached.func);
     }
+    return original;
 }
 
 /// Whether code from `callee_module` may be generated as part of a function of `caller_module`:
@@ -462,24 +600,30 @@ fn compatible(caller_module: *const Module, callee_module: *const Module) bool {
 /// Replaces `call_inst`, a call of `cached.func`, with a block holding a copy of its AIR.
 fn inlineCall(
     gpa: Allocator,
-    zcu: *Zcu,
+    pt: Zcu.PerThread,
     instructions: *std.MultiArrayList(Air.Inst),
     extra: *std.ArrayList(u32),
     call_inst: Air.Inst.Index,
     cached: *const Cached,
     strip: bool,
 ) Error!void {
+    const zcu = pt.zcu;
     const call_data = instructions.items(.data)[@backingInt(call_inst)].pl_op;
     const call_args_len = extra.items[call_data.payload];
     // Copied because copying the body grows `extra`.
     const call_args = try gpa.dupe(Air.Inst.Ref, @ptrCast(extra.items[call_data.payload + 1 ..][0..call_args_len]));
     defer gpa.free(call_args);
     // The callee is called directly with its own type.
-    const result_ty = zcu.typeToFunc(.fromInterned(zcu.funcInfo(cached.func).ty)).?.return_type;
+    const result_ty: Type = .fromInterned(zcu.typeToFunc(.fromInterned(zcu.funcInfo(cached.func).ty)).?.return_type);
+    const result_opv: Air.Inst.Ref = if (!result_ty.hasRuntimeBits(zcu))
+        if (try result_ty.onePossibleValue(pt)) |val| Air.internedToRef(val.toIntern()) else .none
+    else
+        .none;
 
     var copier: Copier = try .init(gpa, zcu, &cached.air, instructions, extra, .{ .inline_call = .{
         .block = call_inst,
-        .result_ty = .fromInterned(result_ty),
+        .result_ty = result_ty,
+        .result_opv = result_opv,
     } });
     defer copier.deinit();
 
@@ -527,7 +671,7 @@ fn inlineCall(
     // The block replaces the call in place, so every use of the call's result now uses the block's.
     instructions.set(@backingInt(call_inst), .{
         .tag = if (strip) .block else .dbg_inline_block,
-        .data = .{ .ty_pl = .{ .ty = .fromInterned(result_ty), .payload = payload } },
+        .data = .{ .ty_pl = .{ .ty = result_ty, .payload = payload } },
     });
 }
 
@@ -591,8 +735,8 @@ const Survey = struct {
 
 /// The size estimate of `body`, in roughly the number of machine instructions it adds to a caller.
 /// Instructions that generate no code (debug info, blocks, breaks, returns, allocations) are free,
-/// a call costs `call_cost`, and code that a branch hint marks cold is free: it is out of the way
-/// of the hot path and usually ends in a panic.
+/// a call costs `call_cost`, and code that a branch hint marks cold is free, as is the branch to
+/// it: it is out of the way of the hot path and usually ends in a panic.
 pub fn bodyCost(air: *const Air, body: []const Air.Inst.Index) u32 {
     const tags = air.instructions.items(.tag);
     var cost: u32 = 0;
@@ -613,8 +757,14 @@ pub fn bodyCost(air: *const Air, body: []const Air.Inst.Index) u32 {
             .dbg_var_ptr,
             .dbg_var_val,
             .dbg_arg_inline,
+            .save_err_return_trace_index,
             => 0,
             .call, .call_always_tail, .call_never_tail, .call_never_inline => call_cost,
+            .cond_br => cost: {
+                // The jump to a cold side, such as that of a safety check, is one that is not taken.
+                const hints = air.unwrapCondBr(inst).branch_hints;
+                break :cost @intFromBool(hints.true != .cold and hints.false != .cold);
+            },
             else => 1,
         };
         cost +|= switch (tag) {
@@ -653,9 +803,51 @@ fn hintedCost(air: *const Air, body: []const Air.Inst.Index, hint: std.lang.Bran
     };
 }
 
+/// Whether `body` has no loop, and calls nothing except on the way to a panic. While such a function
+/// runs it is the innermost one, so inlining it never removes a frame between two others, which
+/// tools that ignore debug info would then miss.
+fn isLeaf(air: *const Air, body: []const Air.Inst.Index) bool {
+    if (diverges(air, body)) return true;
+    const tags = air.instructions.items(.tag);
+    for (body) |inst| switch (tags[@backingInt(inst)]) {
+        .loop,
+        .loop_switch_br,
+        .call,
+        .call_always_tail,
+        .call_never_tail,
+        .call_never_inline,
+        => return false,
+        .block => if (!isLeaf(air, air.unwrapBlock(inst).body)) return false,
+        .dbg_inline_block => if (!isLeaf(air, air.unwrapDbgBlock(inst).body)) return false,
+        .cond_br => {
+            const cond_br = air.unwrapCondBr(inst);
+            if (!isLeaf(air, cond_br.then_body) or !isLeaf(air, cond_br.else_body)) return false;
+        },
+        .switch_br => {
+            const switch_br = air.unwrapSwitch(inst);
+            var it = switch_br.iterateCases();
+            while (it.next()) |case| if (!isLeaf(air, case.body)) return false;
+            if (!isLeaf(air, it.elseBody())) return false;
+        },
+        .@"try", .try_cold => if (!isLeaf(air, air.unwrapTry(inst).else_body)) return false,
+        .try_ptr, .try_ptr_cold => if (!isLeaf(air, air.unwrapTryPtr(inst).else_body)) return false,
+        else => {},
+    };
+    return true;
+}
+
+/// Whether `body` ends in a panic or a trap.
+fn diverges(air: *const Air, body: []const Air.Inst.Index) bool {
+    if (body.len == 0) return false;
+    return switch (air.instructions.items(.tag)[@backingInt(body[body.len - 1])]) {
+        .unreach, .trap => true,
+        else => false,
+    };
+}
+
 /// How an instruction stores its operands. Copying, remapping and hashing an instruction only
 /// depends on this.
-const Shape = enum {
+pub const Shape = enum {
     /// `no_op`.
     none,
     un_op,
@@ -700,7 +892,7 @@ const Shape = enum {
 
 /// Returns `null` for instructions that inlining would change the meaning of, or that never
 /// appear in the AIR Sema produces. A function containing one is not inlined.
-fn shape(tag: Air.Inst.Tag) ?Shape {
+pub fn shape(tag: Air.Inst.Tag) ?Shape {
     return switch (tag) {
         // These refer to the frame or the arguments of the function they appear in.
         .ret_addr,
@@ -935,7 +1127,7 @@ fn shape(tag: Air.Inst.Tag) ?Shape {
 }
 
 /// Copies bodies of one `Air` into another, renumbering instructions and remapping operands.
-const Copier = struct {
+pub const Copier = struct {
     gpa: Allocator,
     zcu: *Zcu,
     src: *const Air,
@@ -954,14 +1146,17 @@ const Copier = struct {
         inline_call: struct {
             block: Air.Inst.Index,
             result_ty: Type,
+            result_opv: Air.Inst.Ref,
             /// What the callee's `ret_ptr`s become.
             ret_ptr: Air.Inst.Ref = .none,
         },
+        /// A copy for the same function without the locals that `Air.Forward` replaces.
+        forward: *Forward,
     },
 
-    const CopyError = Error || error{Unsupported};
+    pub const CopyError = Error || error{Unsupported};
 
-    fn init(
+    pub fn init(
         gpa: Allocator,
         zcu: *Zcu,
         src: *const Air,
@@ -983,19 +1178,19 @@ const Copier = struct {
         };
     }
 
-    fn deinit(c: *Copier) void {
+    pub fn deinit(c: *Copier) void {
         c.gpa.free(c.map);
         c.scratch.deinit(c.gpa);
     }
 
     /// Copies `body` as the main body, returning the payload index of its `Air.Block`.
-    fn copyMainBody(c: *Copier, body: []const Air.Inst.Index) CopyError!u32 {
+    pub fn copyMainBody(c: *Copier, body: []const Air.Inst.Index) CopyError!u32 {
         return c.copyBlockBody(body, &.{});
     }
 
     /// Copies `body` and appends `header` and the copied body to `extra`. Returns the index of
     /// `header`.
-    fn copyBlockBody(c: *Copier, body: []const Air.Inst.Index, header: []const u32) CopyError!u32 {
+    pub fn copyBlockBody(c: *Copier, body: []const Air.Inst.Index, header: []const u32) CopyError!u32 {
         const start = c.scratch.items.len;
         defer c.scratch.shrinkRetainingCapacity(start);
         try c.copyBodyInner(body);
@@ -1013,7 +1208,7 @@ const Copier = struct {
         for (body) |inst| try c.copyInst(inst);
     }
 
-    fn addInst(c: *Copier, inst: Air.Inst) Error!Air.Inst.Index {
+    pub fn addInst(c: *Copier, inst: Air.Inst) Error!Air.Inst.Index {
         const index: Air.Inst.Index = @fromBackingInt(@intCast(c.instructions.len));
         try c.instructions.append(c.gpa, inst);
         return index;
@@ -1026,7 +1221,7 @@ const Copier = struct {
         try c.scratch.append(c.gpa, index);
     }
 
-    fn ref(c: *const Copier, src_ref: Air.Inst.Ref) error{Unsupported}!Air.Inst.Ref {
+    pub fn ref(c: *const Copier, src_ref: Air.Inst.Ref) error{Unsupported}!Air.Inst.Ref {
         if (src_ref == .none) return .none;
         const src_inst = src_ref.toIndex() orelse return src_ref;
         const copied = c.map[@backingInt(src_inst)];
@@ -1080,14 +1275,26 @@ const Copier = struct {
         const data = src.instructions.items(.data)[@backingInt(src_inst)];
         const gpa = c.gpa;
 
+        // With error return tracing, Sema starts every function with this, and leaves it to
+        // liveness to drop it when nothing restores the index. A use makes `ref` fail.
+        if (tag == .save_err_return_trace_index and c.mode != .forward) {
+            c.unsupported = tag;
+            return;
+        }
+
         switch (c.mode) {
             .compact => {},
+            .forward => |forward| if (try forward.replace(c, src_inst)) return,
             .inline_call => |inline_call| switch (tag) {
                 .ret, .ret_safe => return c.emit(src_inst, .{ .tag = .br, .data = .{ .br = .{
                     .block_inst = inline_call.block,
                     .operand = try c.ref(data.un_op),
                 } } }),
                 .ret_load => {
+                    if (inline_call.result_opv != .none) return c.emit(src_inst, .{ .tag = .br, .data = .{ .br = .{
+                        .block_inst = inline_call.block,
+                        .operand = inline_call.result_opv,
+                    } } });
                     const load = try c.addInst(.{ .tag = .load, .data = .{ .ty_op = .{
                         .ty = inline_call.result_ty,
                         .operand = try c.ref(data.un_op),
@@ -1110,7 +1317,7 @@ const Copier = struct {
             },
         }
 
-        const inst_shape = shape(tag) orelse {
+        const inst_shape = shape(tag) orelse (if (c.mode == .forward) Forward.ownShape(tag) else null) orelse {
             c.unsupported = tag;
             return error.Unsupported;
         };
@@ -1221,7 +1428,7 @@ const Copier = struct {
     }
 
     /// Adds the copy of `src_inst`, whose data is filled in once its bodies are copied.
-    fn reserve(c: *Copier, src_inst: Air.Inst.Index, tag: Air.Inst.Tag) Error!Air.Inst.Index {
+    pub fn reserve(c: *Copier, src_inst: Air.Inst.Index, tag: Air.Inst.Tag) Error!Air.Inst.Index {
         const index = try c.addInst(.{ .tag = tag, .data = undefined });
         c.map[@backingInt(src_inst)] = index.toRef();
         try c.scratch.append(c.gpa, index);
@@ -1392,7 +1599,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const Air = @import("../Air.zig");
+const Forward = @import("Forward.zig");
 const InternPool = @import("../InternPool.zig");
 const Module = @import("../Module.zig");
 const Type = @import("../Type.zig");
 const Zcu = @import("../Zcu.zig");
+const target_util = @import("../target.zig");
