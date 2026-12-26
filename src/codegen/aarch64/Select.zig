@@ -13512,21 +13512,30 @@ fn cmpUse(
 
             if (!need_fcvt and isel.isFloatZeroConstant(rhs_vi)) {
                 const lhs_mat = try lhs_vi.matReg(isel);
+                const lhs_moved = !lhs_mat.ra.isVector();
+                const lhs_ra = if (lhs_moved) try isel.allocVecReg() else lhs_mat.ra;
+                defer if (lhs_moved) isel.freeReg(lhs_ra);
                 try isel.emit(switch (bits) {
                     else => unreachable,
-                    16 => .fcmp(lhs_mat.ra.h(), .zero),
-                    32 => .fcmp(lhs_mat.ra.s(), .zero),
-                    64 => .fcmp(lhs_mat.ra.d(), .zero),
+                    16 => .fcmp(lhs_ra.h(), .zero),
+                    32 => .fcmp(lhs_ra.s(), .zero),
+                    64 => .fcmp(lhs_ra.d(), .zero),
                 });
+                if (lhs_moved) try isel.emitFloatFromGeneral(lhs_ra, lhs_mat.ra, bits);
                 try lhs_mat.finish(isel);
                 return;
             }
             const lhs_mat = try lhs_vi.matReg(isel);
             const rhs_mat = try rhs_vi.matReg(isel);
-            const lhs_ra = if (need_fcvt) try isel.allocVecReg() else lhs_mat.ra;
-            defer if (need_fcvt) isel.freeReg(lhs_ra);
-            const rhs_ra = if (need_fcvt) try isel.allocVecReg() else rhs_mat.ra;
-            defer if (need_fcvt) isel.freeReg(rhs_ra);
+            // A float part of a value held in general registers, such as the
+            // payload of an optional float returned in x0, is compared in a
+            // vector register.
+            const lhs_moved = !lhs_mat.ra.isVector();
+            const rhs_moved = !rhs_mat.ra.isVector();
+            const lhs_ra = if (need_fcvt or lhs_moved) try isel.allocVecReg() else lhs_mat.ra;
+            defer if (need_fcvt or lhs_moved) isel.freeReg(lhs_ra);
+            const rhs_ra = if (need_fcvt or rhs_moved) try isel.allocVecReg() else rhs_mat.ra;
+            defer if (need_fcvt or rhs_moved) isel.freeReg(rhs_ra);
             try isel.emit(bits: switch (bits) {
                 else => unreachable,
                 16 => if (need_fcvt)
@@ -13537,9 +13546,11 @@ fn cmpUse(
                 64 => .fcmp(lhs_ra.d(), .{ .register = rhs_ra.d() }),
             });
             if (need_fcvt) {
-                try isel.emit(.fcvt(rhs_ra.s(), rhs_mat.ra.h()));
-                try isel.emit(.fcvt(lhs_ra.s(), lhs_mat.ra.h()));
+                try isel.emit(.fcvt(rhs_ra.s(), if (rhs_moved) rhs_ra.h() else rhs_mat.ra.h()));
+                try isel.emit(.fcvt(lhs_ra.s(), if (lhs_moved) lhs_ra.h() else lhs_mat.ra.h()));
             }
+            if (rhs_moved) try isel.emitFloatFromGeneral(rhs_ra, rhs_mat.ra, bits);
+            if (lhs_moved) try isel.emitFloatFromGeneral(lhs_ra, lhs_mat.ra, bits);
             try rhs_mat.finish(isel);
             try lhs_mat.finish(isel);
             return;
@@ -13588,6 +13599,22 @@ fn cmpUse(
             return;
         },
     }
+}
+
+/// Moves the float of `bits` bits in the low bits of the general register
+/// `src_ra` into the vector register `dst_ra`. A 16-bit float without
+/// `fullfp16` lands in the low half of the 32-bit lane, where `fcvt` from its
+/// `h` view reads it.
+fn emitFloatFromGeneral(isel: *Select, dst_ra: Register.Alias, src_ra: Register.Alias, bits: u16) !void {
+    try isel.emit(switch (bits) {
+        else => unreachable,
+        16 => if (isel.target.cpu.has(.aarch64, .fullfp16))
+            .fmov(dst_ra.h(), .{ .register = src_ra.w() })
+        else
+            .fmov(dst_ra.s(), .{ .register = src_ra.w() }),
+        32 => .fmov(dst_ra.s(), .{ .register = src_ra.w() }),
+        64 => .fmov(dst_ra.d(), .{ .register = src_ra.x() }),
+    });
 }
 
 pub fn loadReg(

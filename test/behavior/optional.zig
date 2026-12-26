@@ -876,3 +876,46 @@ test "optional float returned from a call while general registers hold other val
     try expect(S.read(&out) == 55);
     try expect(out == 0);
 }
+
+test "compare a float with an optional float returned in general registers" {
+    const S = struct {
+        noinline fn rest16(x: u32) ?f16 {
+            return if (x == 0) null else @floatFromInt(x);
+        }
+        noinline fn rest32(x: u32) ?f32 {
+            return if (x == 0) null else @floatFromInt(x);
+        }
+        noinline fn rest64(x: u32) ?f64 {
+            return if (x == 0) null else @floatFromInt(x);
+        }
+        noinline fn eq16(v: f16, x: u32) bool {
+            return v == rest16(x);
+        }
+        noinline fn eq32(v: f32, x: u32) bool {
+            return v == rest32(x);
+        }
+        noinline fn eq64(v: f64, x: u32) bool {
+            return v == rest64(x);
+        }
+        noinline fn neq64(v: f64, x: u32) bool {
+            return v != rest64(x);
+        }
+        noinline fn zero64(x: u32) bool {
+            return rest64(x) == 0.0;
+        }
+    };
+    try expect(S.eq16(3, 3));
+    try expect(!S.eq16(3, 4));
+    try expect(!S.eq16(0, 0));
+    try expect(S.eq32(3, 3));
+    try expect(!S.eq32(3, 4));
+    try expect(!S.eq32(0, 0));
+    try expect(S.eq64(3, 3));
+    try expect(!S.eq64(3, 4));
+    try expect(!S.eq64(0, 0));
+    try expect(!S.neq64(3, 3));
+    try expect(S.neq64(3, 4));
+    try expect(S.neq64(0, 0));
+    try expect(!S.zero64(0));
+    try expect(!S.zero64(5));
+}
