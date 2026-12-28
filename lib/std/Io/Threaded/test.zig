@@ -632,3 +632,40 @@ fn getRandomWtf16Path(allocator: std.mem.Allocator, buf: *std.ArrayList(u16), ra
     try buf.append(allocator, 0);
     return buf.items[0 .. buf.items.len - 1 :0];
 }
+
+test "a signal that interrupts a TCP connect does not break the connection" {
+    if (!builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    const address = listener.socket.address;
+
+    const Interrupter = struct {
+        target: std.c.pthread_t,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn run(i: *@This()) void {
+            while (!i.stop.load(.monotonic)) _ = std.c.pthread_kill(i.target, .IO);
+        }
+    };
+    var interrupter: Interrupter = .{ .target = std.c.pthread_self() };
+    const thread = try std.Thread.spawn(.{}, Interrupter.run, .{&interrupter});
+    defer thread.join();
+    defer interrupter.stop.store(true, .monotonic);
+
+    {
+        defer listener.deinit(io);
+        for (0..500) |_| {
+            const near = try address.connect(io, .{ .mode = .stream });
+            defer near.close(io);
+            const far = try listener.accept(io);
+            far.close(io);
+        }
+    }
+    for (0..500) |_| {
+        try testing.expectError(error.ConnectionRefused, address.connect(io, .{ .mode = .stream }));
+    }
+}

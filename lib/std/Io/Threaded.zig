@@ -12363,19 +12363,38 @@ fn posixBind(
     }
 }
 
+/// The result of a `connect` a signal interrupted. The connection carries on
+/// without the call (POSIX), so calling `connect` again is wrong: macOS answers
+/// ISCONN once it is made, or ALREADY until then. Waits for the socket instead.
+fn posixConnectResult(socket_fd: posix.socket_t) posix.E {
+    var fds: [1]posix.pollfd = .{.{ .fd = socket_fd, .events = posix.POLL.OUT, .revents = 0 }};
+    switch (posix.errno(posix.system.poll(&fds, fds.len, -1))) {
+        .SUCCESS => {},
+        else => |e| return e, // INTR included: the caller checks for cancelation and comes back.
+    }
+    var result: c_int = 0;
+    var len: posix.socklen_t = @sizeOf(c_int);
+    switch (posix.errno(posix.system.getsockopt(socket_fd, posix.SOL.SOCKET, posix.SO.ERROR, @ptrCast(&result), &len))) {
+        .SUCCESS => return @fromBackingInt(@intCast(result)),
+        else => |e| return e,
+    }
+}
+
 fn posixConnect(
     socket_fd: posix.socket_t,
     addr: *const posix.sockaddr,
     addr_len: posix.socklen_t,
 ) !void {
     const syscall: Syscall = try .start();
-    while (true) switch (posix.errno(posix.system.connect(socket_fd, addr, addr_len))) {
+    var interrupted = false;
+    while (true) switch (if (interrupted) posixConnectResult(socket_fd) else posix.errno(posix.system.connect(socket_fd, addr, addr_len))) {
         .SUCCESS => {
             syscall.finish();
             return;
         },
         .INTR => {
             try syscall.checkCancel();
+            interrupted = true;
             continue;
         },
         .ADDRNOTAVAIL => return syscall.fail(error.AddressUnavailable),
